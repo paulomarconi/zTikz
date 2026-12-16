@@ -10,10 +10,11 @@ class tikz_highlighter(QSyntaxHighlighter):
         self.load_highlighting_settings()
         
     def load_highlighting_settings(self):
+        from zTikz.utils.paths import resources_dir
         from zTikz.utils.theme import is_dark_mode
         
         config_name = 'highlighting_config_dark.json' if is_dark_mode() else 'highlighting_config.json'
-        config_path = os.path.join(os.path.dirname(__file__), '..', 'resources', config_name)
+        config_path = os.path.join(resources_dir(), config_name)
         with open(config_path, 'r', encoding='utf-8') as config_file:
             config = json.load(config_file)
         

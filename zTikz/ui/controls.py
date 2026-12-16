@@ -22,7 +22,6 @@ def create_buttons(main_window):
     """)
 
     # Define the path to the icons directory
-    icons_path = os.path.join(os.path.dirname(__file__), '..', 'resources', 'icons')
 
     main_window.new_button = QPushButton()
     main_window.new_button.setIcon(get_icon('new.svg'))

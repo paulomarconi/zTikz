@@ -116,9 +116,8 @@ def save_preamble(self):
 
 def restore_preamble(self):
     """Restore the preamble editor to the default preamble shipped with the app."""
-    default_path = os.path.join(os.path.dirname(__file__), '..', 'resources', 'preamble.default.tex')
     try:
-        default_preamble = read_text_file(default_path)
+        default_preamble = read_text_file(app_paths.default_preamble_path())
     except OSError as e:
         self.output.appendPlainText("\n" + tr("Could not read the default preamble:") + f" {e}")
         return
@@ -126,13 +125,16 @@ def restore_preamble(self):
     # Auto-save the restored default
     self.save_preamble()
 
+def _file_filter():
+    return tr("TikZ/TeX Files") + " (*.tex *.tikz);;" + tr("All Files") + " (*)"
+
 def open_file(self):
     from PyQt6.QtWidgets import QFileDialog
 
     if not self.confirm_discard_changes():
         return
 
-    file_path, _ = QFileDialog.getOpenFileName(self, "Open File", "", "TikZ/TeX Files (*.tex *.tikz);;All Files (*)")
+    file_path, _ = QFileDialog.getOpenFileName(self, tr("Open File"), "", _file_filter())
     if file_path:
         self.load_file(file_path)
 
@@ -165,7 +167,7 @@ def save_file(self):
 
 def save_as_file(self):
     from PyQt6.QtWidgets import QFileDialog
-    file_path, _ = QFileDialog.getSaveFileName(self, "Save File As", "", "TikZ/TeX Files (*.tex *.tikz);;All Files (*)")
+    file_path, _ = QFileDialog.getSaveFileName(self, tr("Save File As"), "", _file_filter())
     return bool(file_path) and _save_to(self, file_path)
 
 def _save_to(self, file_path):
@@ -218,7 +220,7 @@ def new_file(self):
     self.canvas.shapes = []
     self.canvas.update()
     # Use the initial tikz code in the editor when new_file is clicked
-    initial_tikz_code_path = os.path.join(os.path.dirname(__file__), '..', 'resources', 'initial_tikz_code.tex')
+    initial_tikz_code_path = os.path.join(app_paths.resources_dir(), 'initial_tikz_code.tex')
     initial_tikz_code = read_text_file(initial_tikz_code_path)
     self.editor.setPlainText(initial_tikz_code)
     self.editor.document().setModified(False)
@@ -226,7 +228,7 @@ def new_file(self):
     self.update_window_title()
     self.original_preview_pixmap = None
     self.preview.clear()
-    self.preview.setText("Preview will appear here")
+    self.preview.setText(tr("Preview will appear here"))
     self.refresh_overlay_layers()
 
 def export_image(self):
@@ -241,7 +243,7 @@ def export_image(self):
         return
 
     file_path, selected_filter = QFileDialog.getSaveFileName(
-        self, "Save Image", "",
+        self, tr("Save Image"), "",
         "PNG Files (*.png);;PDF Files (*.pdf);;SVG Files (*.svg)")
     if not file_path:
         return
@@ -818,11 +820,10 @@ def _finish_compile(self, job, returncode):
         # and leave the hash unset so the next compile retries.
         errors = _extract_latex_errors(job.log_file)
         _publish(self, job, "tex", "log")
-        self.output.setPlainText(
-            self.output.toPlainText() +
-            f"\n\n{tr('Compilation failed.')} (pdflatex exit code {returncode})\n" +
+        self.output.appendPlainText(
+            f"\n{tr('Compilation failed.')} (pdflatex exit code {returncode})\n" +
             (errors + "\n" if errors else "") +
-            f"{tr('Log file:')} {published_log}\n"
+            f"{tr('Log file:')} {published_log}"
         )
         return
     compile_had_errors = returncode != 0
@@ -888,10 +889,10 @@ def _finish_compile(self, job, returncode):
             self.parser.invalidate_cache()
             self.parse_tikz_and_update_canvas()
         else:
-            self.preview.setText("Failed to load image.")
+            self.preview.setText(tr("Failed to load image."))
     except Exception as e:
         print(f"Rasterization error: {e}")
-        self.preview.setText("Failed to load image.")
+        self.preview.setText(tr("Failed to load image."))
 
     _publish(self, job, "pdf", "tex", "log")
 
@@ -911,16 +912,16 @@ def _finish_compile(self, job, returncode):
     else:
         status_text = f"{tr('Compilation successful.')} "
     compilation_text = (
-        f"\n\n{status_text}"
+        f"\n{status_text}"
         f"(total: {t_end - job.t_start:.2f}s, "
         f"pdflatex: {job.t_latex_done - job.t_latex:.2f}s, "
         f"raster: {t_raster - job.t_latex_done:.2f}s, "
         f"fmt: {'yes' if job.used_fmt else 'no'}).\n"
         f"{tr('Temporary files located at:')} {self.temp_dir}\n"
         f"{tr('tex file:')} {published_tex}\n"
-        f"{tr('pdf file:')} {published_pdf}\n"
+        f"{tr('pdf file:')} {published_pdf}"
     )
-    self.output.setPlainText(self.output.toPlainText() + compilation_text)
+    self.output.appendPlainText(compilation_text)
 
 
 def _end_job(self):

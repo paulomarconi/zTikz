@@ -7,8 +7,8 @@ _is_dark_mode = False
 
 def get_icon(icon_name: str):
     from PyQt6.QtGui import QIcon
-    import os
-    icons_path = os.path.join(os.path.dirname(__file__), '..', 'resources', 'icons')
+    from zTikz.utils.paths import resources_dir
+    icons_path = os.path.join(resources_dir(), 'icons')
     if _is_dark_mode:
         base, ext = os.path.splitext(icon_name)
         dark_name = f"{base}_dark{ext}"

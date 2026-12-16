@@ -101,7 +101,7 @@ class PackagingTests(unittest.TestCase):
 
     def test_requirements_txt_is_valid_pip_format(self):
         self.assertEqual(self.read("requirements.txt").split(),
-                         ["PyQt6", "PyMuPDF>=1.24.3", "antlr4-python3-runtime==4.13.2"])
+                         ["PyQt6", "PyMuPDF>=1.24.3,<2", "antlr4-python3-runtime==4.13.2"])
 
     def test_no_pdf2image_or_poppler_dependency_left(self):
         offenders = []

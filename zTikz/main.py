@@ -4,7 +4,7 @@ from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QP
                              QLabel, QSplitter, QHBoxLayout, QSlider, QSizePolicy,
                              QStackedLayout, QScrollArea, QDoubleSpinBox, QTabWidget, QComboBox,
                              QTreeView, QStyle, QToolButton, QTreeWidget, QTreeWidgetItem)
-from PyQt6.QtCore import Qt, QTimer, QDir, QSortFilterProxyModel, QSize
+from PyQt6.QtCore import Qt, QByteArray, QTimer, QDir, QSortFilterProxyModel, QSize
 from PyQt6.QtGui import QFileSystemModel, QIcon, QPainter, QImageReader
 
 # Import custom modules
@@ -23,7 +23,8 @@ from zTikz.ui.zoom import wheelEvent, zoom_slider, apply_zoom, eventFilter, hand
 from zTikz.ui.controls import create_buttons  
 from zTikz.ui.menu import create_menu       
 from zTikz.ui.editor import code_editor  
-from zTikz.utils.translations import tr
+from zTikz.utils.translations import get_language, set_language, tr, translate_qt
+from zTikz.utils.updates import check_for_updates
 
 
 class PathComboBox(QComboBox):
@@ -151,9 +152,13 @@ class main_window(QMainWindow):
         # Optional overrides from the Settings dialog (empty/None = auto-detect / system default)
         self._pdflatex_path = self.settings.value('pdflatex_path', '') or None
         self._pdf_viewer_path = self.settings.value('pdf_viewer_path', '') or None
+        self._check_updates_on_startup = str(self.settings.value('check_updates_on_startup', False)).lower() == 'true'
+        # Before any widget is created, so that they all start in the right language
+        self._language = self.settings.value('language', '') or 'English'
+        set_language(self._language)
+        translate_qt(QApplication.instance())
 
         # Apply the dark mode logic immediately before widgets are created
-        from PyQt6.QtWidgets import QApplication
         app = QApplication.instance()
         if app:
             set_dark_mode(app, self._dark_mode)
@@ -203,19 +208,17 @@ class main_window(QMainWindow):
         self.output = QPlainTextEdit()
         self.output.setMinimumSize(300, 100)
         self.output.setReadOnly(True)
+        self.output.setMaximumBlockCount(2000)  # drop the oldest lines in a long session
         # Add welcome text from file
-        welcome_path = os.path.join(os.path.dirname(__file__), 'resources', 'welcome.txt')
-        if os.path.exists(welcome_path):
-            self.output.setPlainText(read_text_file(welcome_path))
-        else:
-            self.output.setPlainText("Welcome to TikZ Editor!")
+        welcome_name = 'welcome.es.txt' if get_language() == "Español" else 'welcome.txt'
+        self.output.setPlainText(read_text_file(os.path.join(os.path.dirname(__file__), 'resources', welcome_name)))
         
         # Enable autoscroll for output
         self.output.textChanged.connect(lambda: QTimer.singleShot(0, lambda: self.output.verticalScrollBar().setValue(
             self.output.verticalScrollBar().maximum())))
                 
         # Create preview widget 
-        self.preview = QLabel("Preview will appear here")
+        self.preview = QLabel(tr("Preview will appear here"))
         self.preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.preview.setScaledContents(True)
         self.preview.setMinimumSize(200, 200)
@@ -290,11 +293,11 @@ class main_window(QMainWindow):
         # Create preamble buttons in a horizontal layout
         preamble_buttons_layout = QHBoxLayout()
         
-        save_preamble_button = QPushButton("Save Preamble")
+        save_preamble_button = QPushButton(tr("Save Preamble"))
         save_preamble_button.clicked.connect(self.save_preamble)
         self.save_preamble_button = save_preamble_button
         
-        restore_preamble_button = QPushButton("Restore Preamble")
+        restore_preamble_button = QPushButton(tr("Restore Preamble"))
         restore_preamble_button.clicked.connect(self.restore_preamble)
         self.restore_preamble_button = restore_preamble_button
         
@@ -484,6 +487,7 @@ class main_window(QMainWindow):
         
         # Add the editor and output widgets in a vertical splitter
         editor_output_splitter = QSplitter(Qt.Orientation.Vertical)
+        self.editor_output_splitter = editor_output_splitter
         editor_output_splitter.addWidget(self.editor)
         editor_output_splitter.addWidget(self.output)
         editor_output_splitter.setSizes([600, 300])
@@ -535,7 +539,8 @@ class main_window(QMainWindow):
             cartesian_grid_combo.setCurrentText("10")
         cartesian_grid_combo.currentTextChanged.connect(lambda text: self.canvas.set_cartesian_grid_step_value(float(text)))
         cartesian_grid_combo.setFixedWidth(75)   
-        cartesian_grid_step_label = QLabel("Cartesian grid")
+        cartesian_grid_step_label = QLabel(tr("Cartesian grid"))
+        self.cartesian_grid_label = cartesian_grid_step_label
         
         # Polar grid angle step spinbox at the bottom
         polar_grid_angle_step_spinbox = QDoubleSpinBox()
@@ -544,7 +549,8 @@ class main_window(QMainWindow):
         polar_grid_angle_step_spinbox.setValue(self.canvas.polar_grid_angle_step)
         polar_grid_angle_step_spinbox.valueChanged.connect(lambda value: self.canvas.set_polar_grid_angle_step_value(int(value)))
         polar_grid_angle_step_spinbox.setFixedWidth(75)   
-        polar_grid_angle_step_label = QLabel("Polar grid angle")
+        polar_grid_angle_step_label = QLabel(tr("Polar grid angle"))
+        self.polar_grid_label = polar_grid_angle_step_label
         
         
         # Create the zoom slider at the bottom next to the grid spinbox
@@ -555,7 +561,8 @@ class main_window(QMainWindow):
         zoom_slider.setTickInterval(50) # Adjusted for the wider range
         zoom_slider.valueChanged.connect(lambda value: self.zoom_slider(value))
         zoom_slider.setFixedWidth(150)
-        zoom_slider_label = QLabel("Zoom")
+        zoom_slider_label = QLabel(tr("Zoom"))
+        self.zoom_label = zoom_slider_label
         self.zoom_slider_widget = zoom_slider
         
         # Create zoom combo box with preset values
@@ -602,6 +609,7 @@ class main_window(QMainWindow):
         # Use our separate menu helper to create the menu bar.
         menu_bar = create_menu(self)
         self.setMenuBar(menu_bar)
+        self.restore_layout()
         
         self.compile_tikz()
         self.output.appendPlainText(tr("zTikz loaded. Ready to compile."))
@@ -612,6 +620,7 @@ class main_window(QMainWindow):
             event.ignore()
             return
         self.settings.setValue('last_folder', os.path.normpath(self.file_model.filePath(self.file_tree.rootIndex())))
+        self.save_layout()
         import shutil
         # Stop any running compile first: Windows can't delete a folder a process is using.
         self.shutdown_compilation()
@@ -622,9 +631,51 @@ class main_window(QMainWindow):
             shutil.rmtree(temp_dir, ignore_errors=True)
         super().closeEvent(event)
 
+    def save_layout(self):
+        """Remember the window's size and position and how its panels are arranged."""
+        panel_open = self.left_tabs.maximumWidth() > 100
+        self.settings.setValue('window_geometry', self.saveGeometry())
+        self.settings.setValue('left_panel_tab', self.left_tabs.currentIndex() if panel_open else -1)
+        for key, splitter in (('main_panels', self.main_splitter), ('editor_panels', self.editor_output_splitter)):
+            self.settings.setValue(key, " ".join(str(size) for size in splitter.sizes()))
+
+    def restore_layout(self):
+        """Bring back the layout saved by save_layout, ignoring anything missing or damaged."""
+        def number_list(key, count):
+            numbers = str(self.settings.value(key, '')).split()
+            return [int(n) for n in numbers] if len(numbers) == count and all(n.isdigit() for n in numbers) else None
+
+        geometry = self.settings.value('window_geometry')
+        if isinstance(geometry, QByteArray):
+            self.restoreGeometry(geometry)      # also moves the window back if its screen is gone
+        editor_panels = number_list('editor_panels', 2)
+        if editor_panels and any(editor_panels):
+            self.editor_output_splitter.setSizes(editor_panels)
+        main_panels = number_list('main_panels', 3)
+        if main_panels and any(main_panels[1:]):
+            self.main_splitter.setSizes(main_panels)
+            tab = str(self.settings.value('left_panel_tab', -1))
+            if tab.isdigit() and int(tab) < self.left_tabs.count():
+                self.stored_sizes = main_panels
+                self.left_tabs.setCurrentIndex(int(tab))
+                self.toggle_left_panel(int(tab))
+
     def retranslateUi(self):
         """Update all text in the UI to the current language."""
-        from zTikz.utils.translations import tr
+        translate_qt(QApplication.instance())
+        self.save_preamble_button.setText(tr("Save Preamble"))
+        self.restore_preamble_button.setText(tr("Restore Preamble"))
+        self.cartesian_grid_label.setText(tr("Cartesian grid"))
+        self.polar_grid_label.setText(tr("Polar grid angle"))
+        self.zoom_label.setText(tr("Zoom"))
+        if self.original_preview_pixmap is None:
+            self.preview.setText(tr("Preview will appear here"))
+        self.update_window_title()
+        self.update_parse_status()
+        # The Find dialog is built in the language of the moment: build it again next time
+        if getattr(self, '_find_dialog', None) is not None:
+            self._find_dialog.deleteLater()
+            self._find_dialog = self._find_input = None
         # Main Window
         self.left_tabs.setTabText(0, tr("Files"))
         self.left_tabs.setTabText(1, tr("Snippets"))
@@ -707,7 +758,7 @@ class main_window(QMainWindow):
             # Log parsing error but don't crash
             print(f"Error parsing TikZ code: {e}")
             # Optionally show error in output widget
-            self.output.appendPlainText(f"Error parsing TikZ: {str(e)}")
+            self.output.appendPlainText(tr("Error parsing TikZ:") + f" {e}")
 
     def update_parse_status(self):
         """Tell the user when the canvas overlay can't follow part of the code.
@@ -889,7 +940,7 @@ class main_window(QMainWindow):
         if hasattr(self, 'current_file_path') and self.current_file_path:
             title += os.path.basename(self.current_file_path)
         else:
-            title += "New Tikz file"
+            title += tr("New TikZ file")
             
         if self.editor.document().isModified():
             title += "*"
@@ -957,6 +1008,8 @@ def main():
     # A file given on the command line ("Open with..." in a file manager does the same)
     if len(app.arguments()) > 1:
         window.load_file(app.arguments()[1])
+    if window._check_updates_on_startup:
+        check_for_updates(window, at_startup=True)
     sys.exit(app.exec())
 
 if __name__ == "__main__":

@@ -3,11 +3,12 @@ from PyQt6.QtGui import QAction, QKeySequence
 import os
 from zTikz import __version__
 from zTikz.utils.translations import tr, set_language
+from zTikz.utils.paths import resources_dir
 from zTikz.utils.theme import get_icon
+from zTikz.utils.updates import check_for_updates
 
 def create_menu(main_window):
     menu_bar = QMenuBar(main_window)
-    icons_path = os.path.join(os.path.dirname(__file__), '..', 'resources', 'icons')
     
     # File menu
     file_menu = menu_bar.addMenu(tr("File"))
@@ -193,7 +194,7 @@ def create_menu(main_window):
     help_menu = menu_bar.addMenu(tr("Help"))
 
     check_updates_action = QAction(tr("Check for Updates"), main_window)
-    check_updates_action.triggered.connect(lambda: _open_url("https://paulomarconi.github.io"))
+    check_updates_action.triggered.connect(lambda: check_for_updates(main_window))
     help_menu.addAction(check_updates_action)
 
     help_menu.addSeparator()
@@ -296,7 +297,7 @@ def _show_find_dialog(main_window):
     find_layout = QHBoxLayout()
     find_label = QLabel(tr("Find:"))
     find_input = QLineEdit()
-    find_input.setPlaceholderText("Search...")
+    find_input.setPlaceholderText(tr("Search..."))
     find_layout.addWidget(find_label)
     find_layout.addWidget(find_input)
     layout.addLayout(find_layout)
@@ -305,7 +306,7 @@ def _show_find_dialog(main_window):
     replace_layout = QHBoxLayout()
     replace_label = QLabel(tr("Replace:"))
     replace_input = QLineEdit()
-    replace_input.setPlaceholderText("Replace with...")
+    replace_input.setPlaceholderText(tr("Replace with..."))
     replace_layout.addWidget(replace_label)
     replace_layout.addWidget(replace_input)
     layout.addLayout(replace_layout)
@@ -397,12 +398,6 @@ def _replace_all(main_window):
         editor.setPlainText(new_content)
 
 
-def _open_url(url):
-    """Open a URL in the system's default web browser."""
-    import webbrowser
-    webbrowser.open(url)
-
-
 def _show_about_dialog(main_window):
     """Show the About dialog with app info, icon, and library list."""
     import os
@@ -419,7 +414,7 @@ def _show_about_dialog(main_window):
     main_layout = QHBoxLayout(dialog)
 
     # Left side: app icon
-    icon_path = os.path.join(os.path.dirname(__file__), '..', 'resources', 'icons', 'app_icon.svg')
+    icon_path = os.path.join(resources_dir(), 'icons', 'app_icon.svg')
     icon_label = QLabel()
     icon_label.setFixedSize(128, 128)
     icon_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -506,7 +501,7 @@ def _show_settings_dialog(main_window):
     def browse_latex():
         from PyQt6.QtWidgets import QFileDialog
         fp, _ = QFileDialog.getOpenFileName(
-            dialog, "Select pdfLaTeX executable", "",
+            dialog, tr("Select the pdfLaTeX program"), "",
             executable_file_filter()
         )
         if fp:
@@ -538,7 +533,7 @@ def _show_settings_dialog(main_window):
     def browse_pdf():
         from PyQt6.QtWidgets import QFileDialog
         fp, _ = QFileDialog.getOpenFileName(
-            dialog, "Select PDF viewer executable", "",
+            dialog, tr("Select the PDF viewer program"), "",
             executable_file_filter()
         )
         if fp:
@@ -600,9 +595,11 @@ def _show_settings_dialog(main_window):
             main_window.compile_tikz()
 
         main_window._check_updates_on_startup = check_updates_cb.isChecked()
+        main_window.settings.setValue('check_updates_on_startup', check_updates_cb.isChecked())
 
         selected_lang = lang_combo.currentText()
         main_window._language = selected_lang
+        main_window.settings.setValue('language', selected_lang)
         set_language(selected_lang)
 
         # Rebuild the menu bar with the new language

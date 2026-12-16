@@ -44,6 +44,12 @@ Set the `ZTIKZ_DATA_DIR` environment variable to keep the preamble in a differen
 
 ## Installation
 
+### Windows installer
+
+Download the setup file from the [latest release](https://github.com/paulomarconi/zTikz/releases/latest) and run it. It needs no Python, but you still need a LaTeX distribution (see above).
+
+### With pip (Windows, Linux and macOS)
+
 The project is structured as a standard Python package. You can install it locally using `pip`:
 
 ```bash
@@ -83,6 +89,22 @@ powershell -ExecutionPolicy Bypass -File installer/build.ps1
 ```
 
 It runs the tests, builds the program, checks that it works without Python on `PATH` and writes `dist/zTikz-<version>-setup.exe`. The setup needs no Python, but the user still needs a LaTeX distribution. It is not code-signed unless you pass `-SignCommand`, so Windows SmartScreen may warn about an unknown publisher.
+
+### Publishing a release
+
+Commit and push the code first, because the release tag points to the last commit on GitHub. Then create the release with the [GitHub CLI](https://cli.github.com/), using the version you built:
+
+```powershell
+gh release create v1.0.0 "dist\zTikz-1.0.0-setup.exe" --title "zTikz v1.0.0" --notes "windows installer version"
+```
+
+To replace the file later without making a new release:
+
+```powershell
+gh release upload v1.0.0 "dist\zTikz-1.0.0-setup.exe" --clobber
+```
+
+Replacing the file does not notify anyone: "Check for Updates" in zTikz compares version numbers, so users are only told about a release with a higher one (tagged like `v1.0.1`).
 
 ## Running the tests
 

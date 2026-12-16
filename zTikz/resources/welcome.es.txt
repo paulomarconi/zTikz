@@ -1,0 +1,10 @@
+¡Bienvenido a zTikz Editor!
+Creado por Paulo Loma Marconi https://paulomarconi.github.io
+
+Consejos rápidos:
+- Dibuje figuras con los botones de la barra de herramientas.
+- Active o desactive la capa editable sobre la vista previa compilada con su botón.
+- Edite el preámbulo de LaTeX en la pestaña izquierda "Preámbulo".
+- Navegue por sus carpetas en el panel izquierdo "Archivos".
+- Haga zoom con Ctrl+rueda del ratón.
+- El resultado de la compilación aparecerá aquí.
