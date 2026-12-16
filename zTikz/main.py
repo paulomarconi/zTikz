@@ -8,10 +8,11 @@ from PyQt6.QtCore import Qt, QTimer, QDir, QSortFilterProxyModel, QSize
 from PyQt6.QtGui import QFileSystemModel, QIcon, QPainter, QImageReader
 
 # Import custom modules
+from zTikz import __version__
 from zTikz.ui.canvas import drawing_canvas
 from zTikz.ui.highlighter import tikz_highlighter
 from zTikz.parser.parser import tikz_parser
-from zTikz.utils.functions import (compile_tikz, export_image, open_file, save_file, save_as_file, new_file, confirm_discard_changes, read_text_file,
+from zTikz.utils.functions import (compile_tikz, export_image, open_file, load_file, save_file, save_as_file, new_file, confirm_discard_changes, read_text_file,
                        use_edit_tool, use_path_tool, use_smooth_curve, use_rectangle, use_circle, use_ellipse, use_arc, 
                        toggle_overlay, toggle_grid_visibility, toggle_reference_points_visibility,
                        update_tikz_code, toggle_left_panel, save_preamble, restore_preamble,
@@ -376,8 +377,11 @@ class main_window(QMainWindow):
         # Files Tree View
         self.file_model = CustomFileSystemModel()
         
-        app_dir = os.path.dirname(os.path.abspath(__file__))
-        self.file_model.setRootPath(app_dir)
+        # Start in the folder used last time, or the home folder
+        start_dir = self.settings.value('last_folder', '') or ''
+        if not os.path.isdir(start_dir):
+            start_dir = os.path.expanduser('~')
+        self.file_model.setRootPath(start_dir)
         
         self.file_model.setNameFilters(["*.tex", "*.tikz"])
         self.file_model.setNameFilterDisables(False)
@@ -389,9 +393,9 @@ class main_window(QMainWindow):
         self.dir_history = []
         self.dir_history_index = -1
         
-        # Initialize the path to the app directory
-        self._update_path_ui(app_dir)
-        self._add_to_history(app_dir)
+        # Initialize the path to the start folder
+        self._update_path_ui(start_dir)
+        self._add_to_history(start_dir)
         
         self.file_tree.setAnimated(False)
         self.file_tree.setIndentation(20)
@@ -607,6 +611,7 @@ class main_window(QMainWindow):
         if not self.confirm_discard_changes():
             event.ignore()
             return
+        self.settings.setValue('last_folder', os.path.normpath(self.file_model.filePath(self.file_tree.rootIndex())))
         import shutil
         # Stop any running compile first: Windows can't delete a folder a process is using.
         self.shutdown_compilation()
@@ -760,6 +765,7 @@ class main_window(QMainWindow):
     compile_tikz = compile_tikz
     export_image = export_image
     open_file = open_file
+    load_file = load_file
     save_file = save_file
     save_as_file = save_as_file
     new_file = new_file
@@ -789,8 +795,6 @@ class main_window(QMainWindow):
     def _update_path_ui(self, path):
         # Update main file tree
         self.file_tree.setRootIndex(self.file_model.index(path))
-        # Update combo box text
-        self.path_combo.lineEdit().setText(path)
         # Update proxy filter
         self.dir_proxy_model.set_target_path(path)
         # Update combo box popup tree selection
@@ -800,6 +804,8 @@ class main_window(QMainWindow):
             if proxy_index.isValid():
                 self.dir_tree.setCurrentIndex(proxy_index)
                 self.dir_tree.scrollTo(proxy_index)
+        # Update combo box text last: changing the popup's filter or selection overwrites it
+        self.path_combo.lineEdit().setText(path)
 
     def on_path_entered(self):
         path = self.path_combo.currentText().strip()
@@ -871,10 +877,7 @@ class main_window(QMainWindow):
                 if not self.confirm_discard_changes():
                     return
 
-                content = read_text_file(file_path)
-                self.editor.setPlainText(content)
-                self.editor.document().setModified(False)
-                self.current_file_path = file_path
+                self.load_file(file_path, sync_tree=False)
         else:
             # If a directory is double clicked, navigate into it
             path = self.file_model.filePath(index)
@@ -901,16 +904,49 @@ class main_window(QMainWindow):
     handle_zoom_wheel = handle_zoom_wheel
     
 
+_windows_mutex = None  # kept open for as long as the app runs
+
+
+def register_with_windows():
+    """Windows only: give the taskbar our own identity (icon, grouping) and hold a mutex, which
+    the installer checks so it never replaces or removes the program while it is running.
+    Both names are repeated in installer/zTikz.iss."""
+    global _windows_mutex
+    if sys.platform == "win32":
+        import ctypes
+        try:
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("paulomarconi.zTikz")
+            create_mutex = ctypes.windll.kernel32.CreateMutexW
+            create_mutex.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p]
+            create_mutex.restype = ctypes.c_void_p
+            _windows_mutex = create_mutex(None, False, "zTikzEditorRunning")
+        except (AttributeError, OSError) as e:
+            print(f"Could not register with Windows: {e}")
+
+
+def report_unexpected_error(exc_type, exc, tb):
+    """sys.excepthook: show an unexpected error in the output panel and carry on.
+    Without a hook of our own PyQt ends the program, and unsaved work is lost."""
+    import traceback
+    sys.__excepthook__(exc_type, exc, tb)
+    windows = [w for w in QApplication.topLevelWidgets() if isinstance(w, main_window)] if QApplication.instance() else []
+    details = "".join(traceback.format_exception(exc_type, exc, tb)).strip()
+    for window in windows:
+        # The same error can come back with every repaint or mouse move: show it once
+        if getattr(window, '_last_unexpected_error', None) != details:
+            window._last_unexpected_error = details
+            window.output.appendPlainText(
+                "\n" + tr("Unexpected error. Your text is still here, but saving it now is a good idea.") +
+                "\n" + details)
+
+
 def main():
     if len(sys.argv) > 1 and sys.argv[1] in ("--version", "-v"):
-        try:
-            import importlib.metadata
-            version = importlib.metadata.version("ztikz")
-            print(f"zTikz version {version}")
-        except Exception:
-            print("zTikz version 1.0.0")
+        print(f"zTikz version {__version__}")
         sys.exit(0)
 
+    sys.excepthook = report_unexpected_error
+    register_with_windows()
     app = QApplication(sys.argv)
     
     # Remove the 256MB image allocation limit to allow loading high-res PDF previews
@@ -918,6 +954,9 @@ def main():
     
     window = main_window()
     window.show()
+    # A file given on the command line ("Open with..." in a file manager does the same)
+    if len(app.arguments()) > 1:
+        window.load_file(app.arguments()[1])
     sys.exit(app.exec())
 
 if __name__ == "__main__":

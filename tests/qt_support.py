@@ -21,11 +21,23 @@ _SANDBOX = tempfile.mkdtemp(prefix="ztikz-test-sandbox-")
 atexit.register(shutil.rmtree, _SANDBOX, ignore_errors=True)
 os.environ["ZTIKZ_DATA_DIR"] = os.path.join(_SANDBOX, "data")
 
-from PyQt6.QtCore import QSettings  # noqa: E402
+from PyQt6 import QtCore  # noqa: E402
 from PyQt6.QtWidgets import QApplication, QFileDialog, QMessageBox  # noqa: E402
 
-QSettings.setDefaultFormat(QSettings.Format.IniFormat)
-QSettings.setPath(QSettings.Format.IniFormat, QSettings.Scope.UserScope, os.path.join(_SANDBOX, "settings"))
+_RealQSettings = QtCore.QSettings
+_RealQSettings.setPath(_RealQSettings.Format.IniFormat, _RealQSettings.Scope.UserScope,
+                       os.path.join(_SANDBOX, "settings"))
+
+
+class _SandboxedQSettings(_RealQSettings):
+    """QSettings(org, app) always uses the native store (on Windows the real registry) and ignores
+    setDefaultFormat, so the class itself is replaced by one that writes to the sandbox."""
+
+    def __init__(self, organization, application):
+        super().__init__(self.Format.IniFormat, self.Scope.UserScope, organization, application)
+
+
+QtCore.QSettings = _SandboxedQSettings   # the app imports it when a window is created
 
 from zTikz.utils import paths as app_paths  # noqa: E402
 from zTikz.utils.latex import find_pdflatex  # noqa: E402

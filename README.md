@@ -74,6 +74,16 @@ Alternatively, you can run the module directly via Python:
 python -m zTikz.main
 ```
 
+## Building the Windows installer
+
+Needs conda with the dependencies plus `pyinstaller`, and [Inno Setup 7](https://jrsoftware.org/isinfo.php). Set the version in `zTikz/__init__.py`, then run:
+
+```bash
+powershell -ExecutionPolicy Bypass -File installer/build.ps1
+```
+
+It runs the tests, builds the program, checks that it works without Python on `PATH` and writes `dist/zTikz-<version>-setup.exe`. The setup needs no Python, but the user still needs a LaTeX distribution. It is not code-signed unless you pass `-SignCommand`, so Windows SmartScreen may warn about an unknown publisher.
+
 ## Running the tests
 
 ```bash

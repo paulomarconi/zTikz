@@ -13,7 +13,7 @@
 # Shape dict format (same as the old regex-based parser):
 #   {
 #       'type'  : str,           # 'rectangle', 'circle', 'ellipse', 'arc',
-#                                #   'line', 'path', 'node', 'bezier',
+#                                #   'line', 'path', 'node',
 #                                #   'polygon', 'grid', 'parabola'
 #       'points': [QPointF, ...],
 #       'style' : dict,          # output of parse_style()
@@ -26,6 +26,7 @@
 
 import math
 import re
+from dataclasses import dataclass
 
 from PyQt6.QtCore import QPointF, QPoint
 from PyQt6.QtGui import QColor, QFont
@@ -34,6 +35,29 @@ from PyQt6.QtGui import QColor, QFont
 
 from zTikz.antlr.TikzParser import TikzParser
 from zTikz.antlr.TikzParserVisitor import TikzParserVisitor
+
+
+# Length units in cm (TikZ's default unit). em and ex are those of the default 10pt font.
+UNIT_CM = {
+    'cm': 1.0, 'mm': 0.1, 'in': 2.54,
+    'pt': 2.54 / 72.27, 'bp': 2.54 / 72, 'pc': 12 * 2.54 / 72.27,
+    'em': 10.00002 * 2.54 / 72.27, 'ex': 4.30554 * 2.54 / 72.27,
+}
+
+
+@dataclass
+class CoordToken:
+    """What a coordinate written in the source means, so that it can be edited in its own terms.
+
+    values are the two numbers as written: (x, y), or (angle, radius) if polar, lengths in cm.
+    For a relative coordinate (+ or ++), base_interval locates the coordinate it is relative to
+    (None if that isn't a numeric coordinate).
+    """
+    values: tuple[float, float]
+    polar: bool
+    relative: bool
+    base_interval: tuple[int, int] | None
+    pixels_per_cm: float
 
 
 class TikzVisitor(TikzParserVisitor):
@@ -51,21 +75,26 @@ class TikzVisitor(TikzParserVisitor):
     # Construction & configuration
     # ------------------------------------------------------------------
 
-    def __init__(self, scaling: float = 10.0, canvas_height: float = 800.0):
+    def __init__(self, scaling: float = 10.0, canvas_height: float = 800.0, offset: int = 0):
         """
         :param scaling:       Pixels per TikZ unit (default 10 → 1cm = 10px).
         :param canvas_height: Canvas height in pixels (used for y-flip).
+        :param offset:        Characters added in front of the user's code before parsing; all
+                              reported intervals are positions in the user's code.
         """
         super().__init__()
 
         self.scaling = scaling
         self.canvas_height = canvas_height
+        self.offset = offset
         self.tikz_scale = 1.0    # updated when [scale=…] is found in tikzpicture opts
         self.global_styles: dict = {}
 
         # Accumulated list of shape dicts — filled during tree walk
         self.shapes: list = []
         self.named_nodes: dict[str, QPointF] = {}
+        # Every numeric coordinate of the source, by its (start, stop) character interval
+        self.coord_tokens: dict[tuple[int, int], CoordToken] = {}
 
         # Default style values (same as old regex parser for consistency)
         self.default_line_width = 1.0
@@ -104,15 +133,21 @@ class TikzVisitor(TikzParserVisitor):
 
     def _get_number(self, ctx) -> float:
         """
-        Extract a plain float from a numberunit context.
-        Ignores the unit (cm, pt, etc.) — TikZ default unit is cm.
+        Extract a number from a numberunit context, lengths converted to cm.
+        A plain number is returned as it is (TikZ's default unit is cm).
         """
         if ctx is None:
             return 0.0
         try:
-            return float(ctx.NUMBER().getText())
-        except Exception:
+            value = float(ctx.NUMBER().getText())
+        except (AttributeError, ValueError):
             return 0.0
+        unit = ctx.unit().getText() if ctx.unit() else 'cm'
+        return value * UNIT_CM.get(unit, 1.0)
+
+    def _interval(self, ctx) -> tuple[int, int]:
+        """The (start, stop) character indices of a context in the user's code."""
+        return (ctx.start.start - self.offset, ctx.stop.stop - self.offset)
 
     # ------------------------------------------------------------------
     # Parse inline style options
@@ -300,38 +335,34 @@ class TikzVisitor(TikzParserVisitor):
     # Coordinate context helpers
     # ------------------------------------------------------------------
 
-    def _get_coord(self, ctx, last_coord: QPointF | None = None) -> QPointF | None:
+    def _get_coord(self, ctx, base: QPointF | None = None,
+                   base_interval: tuple[int, int] | None = None) -> QPointF | None:
         """
-        Extract a QPointF from a coordinate context.
-        Returns None if the coordinate is a node name (not numeric).
+        Extract a QPointF from a coordinate context and remember how it was written.
+        base is the point that + and ++ coordinates are relative to.
+        Returns None if the coordinate is an unknown node name.
         """
         if ctx is None:
             return None
         cv = ctx.coord_value()
         if cv is None:
             return None
-            
-        is_relative = ctx.PLUS() is not None and len(ctx.PLUS()) > 0
-        
-        # Numeric coordinate
+
         nums = cv.numberunit()
         if nums and len(nums) == 2:
-            if cv.COLON():
-                angle = self._get_number(nums[0])
-                radius = self._get_number(nums[1])
-                rad = math.radians(angle)
-                x = radius * math.cos(rad)
-                y = radius * math.sin(rad)
+            a, b = self._get_number(nums[0]), self._get_number(nums[1])
+            polar = cv.COLON() is not None
+            if polar:
+                x, y = b * math.cos(math.radians(a)), b * math.sin(math.radians(a))
             else:
-                x = self._get_number(nums[0])
-                y = self._get_number(nums[1])
-                
-            if is_relative and last_coord is not None:
-                dx = x * self.tikz_scale * self.scaling
-                dy = -y * self.tikz_scale * self.scaling
-                return QPointF(last_coord.x() + dx, last_coord.y() + dy)
-            return self._to_canvas(x, y)
-            
+                x, y = a, b
+            relative = bool(ctx.PLUS())
+            self.coord_tokens[self._interval(ctx)] = CoordToken(
+                (a, b), polar, relative, base_interval if relative else None,
+                self.tikz_scale * self.scaling)
+            point = self._to_canvas(x, y)
+            return point + base if relative and base is not None else point
+
         if cv.ID():
             return self.named_nodes.get(cv.ID().getText())
         return None
@@ -343,7 +374,7 @@ class TikzVisitor(TikzParserVisitor):
         cv = ctx.coord_value()
         if cv is None or not cv.numberunit() or len(cv.numberunit()) != 2:
             return None
-        return (ctx.start.start, ctx.stop.stop)
+        return self._interval(ctx)
 
     def visitStandalone_node(self, ctx: TikzParser.Standalone_nodeContext):
         """
@@ -371,7 +402,7 @@ class TikzVisitor(TikzParserVisitor):
                 'intervals': [self._get_coord_interval(ctx.coordinate())] if ctx.coordinate() else [],
                 'text':   text,
                 'style':  style,
-                'cmd_interval': (ctx.start.start, ctx.stop.stop)
+                'cmd_interval': self._interval(ctx)
             })
 
     # ------------------------------------------------------------------
@@ -418,7 +449,7 @@ class TikzVisitor(TikzParserVisitor):
                - coordinates  → path points
                - shape_spec   → emit shape immediately
                - arc_spec     → emit arc
-               - control_spec → emit bezier
+               - control_spec → control points, added to the path points
                - node_inline  → emit node
                - edge_op      → just a connector, no shape emitted
         """
@@ -435,9 +466,12 @@ class TikzVisitor(TikzParserVisitor):
         # We accumulate points for polylines; when we see a shape_spec we
         # emit the accumulated points (if any) plus the new shape.
         path_points: list[QPointF] = []
-        path_intervals: list[tuple[int, int]] = []
+        path_intervals: list[tuple[int, int] | None] = []   # parallel to path_points
         last_coord: QPointF | None = None
         last_interval: tuple[int, int] | None = None
+        # What + and ++ are relative to: the last coordinate not written with a single +
+        base: QPointF | None = None
+        base_interval: tuple[int, int] | None = None
         is_plot = False
 
         elements = ctx.path_element() or []
@@ -447,18 +481,28 @@ class TikzVisitor(TikzParserVisitor):
 
             # ---- coordinate ----
             if elem.coordinate():
-                pt = self._get_coord(elem.coordinate(), last_coord)
+                pt = self._get_coord(elem.coordinate(), base, base_interval)
                 if pt is not None:
                     path_points.append(pt)
                     interval = self._get_coord_interval(elem.coordinate())
-                    if interval: path_intervals.append(interval)
+                    path_intervals.append(interval)
                     last_coord = pt
                     last_interval = interval
+                    if len(elem.coordinate().PLUS()) != 1:
+                        base, base_interval = pt, interval
 
             # ---- shape_spec  (rectangle / circle / ellipse / grid / parabola) ----
             elif elem.shape_spec():
                 ss = elem.shape_spec()
-                self._emit_shape_spec(ss, last_coord, last_interval, style)
+                self._emit_shape_spec(ss, last_coord, last_interval, style, base, base_interval)
+                corner = ss.coordinate()
+                if corner and last_coord is not None:
+                    # The path continues from the opposite corner
+                    pt = self._get_coord(corner, base, base_interval)
+                    if pt is not None:
+                        last_coord, last_interval = pt, self._get_coord_interval(corner)
+                        if len(corner.PLUS()) != 1:
+                            base, base_interval = last_coord, last_interval
 
             # ---- arc ----
             elif elem.arc_spec():
@@ -469,8 +513,9 @@ class TikzVisitor(TikzParserVisitor):
                 
                 center_interval = None
                 typed_center_pt = None
-                if is_relative and len(path_intervals) >= 2:
-                    center_interval = path_intervals[-2]
+                if is_relative and i >= 2 and elements[i-2].coordinate():
+                    # `(c) ++(angle:radius) arc ...` is the usual way to draw an arc around c
+                    center_interval = self._get_coord_interval(elements[i-2].coordinate())
                 elif not is_relative and i >= 2 and elements[i-2].coordinate():
                     # If absolute arc is immediately preceded by two coordinates (e.g. `(c) (s) arc`),
                     # map the first coordinate as the intended center to allow auto-correction.
@@ -478,15 +523,21 @@ class TikzVisitor(TikzParserVisitor):
                     if len(path_points) >= 2:
                         typed_center_pt = path_points[-2]
                     
-                self._emit_arc(elem.arc_spec(), last_coord, last_interval, is_relative, center_interval, typed_center_pt, style)
+                end = self._emit_arc(elem.arc_spec(), last_coord, last_interval, center_interval, typed_center_pt, style)
+                if end is not None:
+                    last_coord, last_interval = end, None
+                    base, base_interval = end, None
 
             # ---- bezier controls ----
             elif elem.control_spec():
-                self._emit_control(elem.control_spec(), path_points, style) # TODO: bezier intervals
+                if path_points:
+                    end_ctx = elements[i+1].coordinate() if i + 1 < len(elements) else None
+                    self._add_control_points(elem.control_spec(), end_ctx, base, base_interval,
+                                             path_points, path_intervals)
 
             # ---- inline node (node [opts] {text}) ----
             elif elem.node_inline():
-                self._emit_node_inline(elem.node_inline(), last_coord, style)
+                self._emit_node_inline(elem.node_inline(), last_coord, style, base, base_interval)
 
             # ---- brace_text directly on path (label without 'node' keyword) ----
             elif elem.brace_text():
@@ -496,7 +547,7 @@ class TikzVisitor(TikzParserVisitor):
                     pts = []
                     intervals = []
                     # elem.brace_text().start.start gives the index of '{'
-                    base_offset = elem.brace_text().start.start + 1
+                    base_offset = elem.brace_text().start.start + 1 - self.offset
                     matches = re.finditer(r'\(([^,]+),([^)]+)\)', text)
                     for m in matches:
                         try:
@@ -505,7 +556,10 @@ class TikzVisitor(TikzParserVisitor):
                             px = x * self.tikz_scale * self.scaling
                             py = -y * self.tikz_scale * self.scaling
                             pts.append(QPointF(px, py))
-                            intervals.append((base_offset + m.start(), base_offset + m.end() - 1))
+                            interval = (base_offset + m.start(), base_offset + m.end() - 1)
+                            intervals.append(interval)
+                            self.coord_tokens[interval] = CoordToken(
+                                (x, y), False, False, None, self.tikz_scale * self.scaling)
                         except ValueError:
                             pass
                     if pts:
@@ -552,14 +606,15 @@ class TikzVisitor(TikzParserVisitor):
             pass
 
         for i in range(num_shapes_before, len(self.shapes)):
-            self.shapes[i]['cmd_interval'] = (ctx.start.start, ctx.stop.stop)
+            self.shapes[i]['cmd_interval'] = self._interval(ctx)
 
     # ------------------------------------------------------------------
     # Shape spec emission helpers
     # ------------------------------------------------------------------
 
     def _emit_shape_spec(self, ctx: TikzParser.Shape_specContext,
-                         origin: QPointF | None, origin_interval: tuple[int, int] | None, style: dict):
+                         origin: QPointF | None, origin_interval: tuple[int, int] | None, style: dict,
+                         base: QPointF | None, base_interval: tuple[int, int] | None):
         """
         Convert a shape_spec context into one or more shape dicts.
         """
@@ -568,13 +623,13 @@ class TikzVisitor(TikzParserVisitor):
 
         # ---- RECTANGLE  (p1) rectangle (p2) ----
         if ctx.RECTANGLE():
-            p2 = self._get_coord(ctx.coordinate())
+            p2 = self._get_coord(ctx.coordinate(), base, base_interval)
             p2_int = self._get_coord_interval(ctx.coordinate())
             if p2 is not None:
                 self.shapes.append({
                     'type':      'rectangle',
                     'points':    [origin, p2],
-                    'intervals': [origin_interval, p2_int] if origin_interval and p2_int else [],
+                    'intervals': [origin_interval, p2_int],
                     'style':     style,
                 })
 
@@ -584,12 +639,12 @@ class TikzVisitor(TikzParserVisitor):
             r_int = None
             if ctx.circle_size():
                 radius = self._get_number(ctx.circle_size().numberunit()) * self.tikz_scale * self.scaling
-                r_int = (ctx.circle_size().start.start, ctx.circle_size().stop.stop)
+                r_int = self._interval(ctx.circle_size())
             radius_pt = QPointF(origin.x() + radius, origin.y())
             self.shapes.append({
                 'type':      'circle',
                 'points':    [origin, radius_pt],
-                'intervals': [origin_interval, r_int] if origin_interval and r_int else [],
+                'intervals': [origin_interval, r_int],
                 'style':     style,
             })
 
@@ -603,11 +658,11 @@ class TikzVisitor(TikzParserVisitor):
                     rx = self._get_number(nums[0]) * self.tikz_scale * self.scaling
                 if len(nums) >= 2:
                     ry = self._get_number(nums[1]) * self.tikz_scale * self.scaling
-                e_int = (ctx.ellipse_size().start.start, ctx.ellipse_size().stop.stop)
+                e_int = self._interval(ctx.ellipse_size())
             self.shapes.append({
                 'type':      'ellipse',
                 'points':    [origin],
-                'intervals': [origin_interval, e_int] if origin_interval and e_int else [],
+                'intervals': [origin_interval, e_int],
                 'rx':        rx,
                 'ry':        ry,
                 'style':     style,
@@ -615,25 +670,25 @@ class TikzVisitor(TikzParserVisitor):
 
         # ---- GRID  grid (corner) ----
         elif ctx.GRID():
-            p2 = self._get_coord(ctx.coordinate())
+            p2 = self._get_coord(ctx.coordinate(), base, base_interval)
             p2_int = self._get_coord_interval(ctx.coordinate())
             if p2 is not None:
                 self.shapes.append({
                     'type':      'grid',
                     'points':    [origin, p2],
-                    'intervals': [origin_interval, p2_int] if origin_interval and p2_int else [],
+                    'intervals': [origin_interval, p2_int],
                     'style':     style,
                 })
 
         # ---- PARABOLA  parabola (endpoint) ----
         elif ctx.PARABOLA():
-            p2 = self._get_coord(ctx.coordinate())
+            p2 = self._get_coord(ctx.coordinate(), base, base_interval)
             p2_int = self._get_coord_interval(ctx.coordinate())
             if p2 is not None:
                 self.shapes.append({
                     'type':      'parabola',
                     'points':    [origin, p2],
-                    'intervals': [origin_interval, p2_int] if origin_interval and p2_int else [],
+                    'intervals': [origin_interval, p2_int],
                     'style':     style,
                 })
 
@@ -643,22 +698,22 @@ class TikzVisitor(TikzParserVisitor):
 
     def _emit_arc(self, ctx: TikzParser.Arc_specContext,
                   start_pt: QPointF | None, start_interval: tuple[int, int] | None, 
-                  is_relative: bool, center_interval: tuple[int, int] | None,
+                  center_interval: tuple[int, int] | None,
                   typed_center_pt: QPointF | None, style: dict):
         """
-        Emit an arc shape.
+        Emit an arc shape and return its end point (None if the arc can't be interpreted).
         TikZ arc syntax: arc(start_angle : end_angle : radius)
         The given coordinate is the START point on the arc, NOT the centre.
         """
         if ctx is None or start_pt is None:
-            return
+            return None
         params = ctx.arc_params()
         if params is None:
-            return
+            return None
 
         nums = params.numberunit()
         if len(nums) < 3:
-            return
+            return None
 
         start_angle = self._get_number(nums[0])
         end_angle   = self._get_number(nums[1])
@@ -681,15 +736,10 @@ class TikzVisitor(TikzParserVisitor):
         ey_tikz = cy_tikz + radius_tikz * math.sin(rad_end)
         end_pt  = self._to_canvas(ex_tikz, ey_tikz)
 
-        intervals = []
-        if center_interval:
-            intervals.append(center_interval)
-        if start_interval:
-            intervals.append(start_interval)
-        
-        arc_interval = (ctx.start.start, ctx.stop.stop) if ctx else None
-        if arc_interval:
-            intervals.append(arc_interval)
+        # [center, start, arc parameters]; the last is the text between the parentheses
+        intervals = [center_interval] if center_interval else []
+        intervals.append(start_interval)
+        intervals.append(self._interval(params))
 
         pts = [center, start_pt, end_pt]
         if typed_center_pt:
@@ -703,40 +753,39 @@ class TikzVisitor(TikzParserVisitor):
             'end_angle':   end_angle,
             'radius':      radius_px,
             'style':       style,
-            'is_relative': is_relative,
         })
-    # Bezier control emission
+        return end_pt
+
+    # ------------------------------------------------------------------
+    # Bezier control points
     # ------------------------------------------------------------------
 
-    def _emit_control(self, ctx: TikzParser.Control_specContext,
-                      path_points: list, style: dict):
+    def _add_control_points(self, ctx: TikzParser.Control_specContext, end_ctx,
+                            base: QPointF, base_interval: tuple[int, int] | None,
+                            path_points: list, path_intervals: list):
         """
-        Emit a bezier curve from .. controls (p1) and (p2) ..
-        Requires that path_points has at least one point (start).
+        Add the points of .. controls (c1) and (c2) .. to the path, so that the canvas shows
+        them as handles and moves them together with the curve. A relative c1 is relative to
+        the start of the curve and a relative c2 to its end (the next coordinate of the path).
         """
-        if ctx is None or not path_points:
-            return
-        start = path_points[-1]
-        coords = ctx.coordinate()
-        if not coords:
-            return
-        ctrl1 = self._get_coord(coords[0])
-        ctrl2 = self._get_coord(coords[1]) if len(coords) > 1 else ctrl1
-        # The end point comes as the NEXT coordinate in the parent path,
-        # but for now we emit with what we have (end = ctrl2 if no further point)
-        if ctrl1 and ctrl2:
-            self.shapes.append({
-                'type':   'bezier',
-                'points': [start, ctrl1, ctrl2, ctrl2],  # end updated if next coord exists
-                'style':  style,
-            })
+        end = self._get_coord(end_ctx, base, base_interval)
+        references = [(base, base_interval), (end, self._get_coord_interval(end_ctx))]
+        for coord, (reference, interval) in zip(ctx.coordinate(), references):
+            if reference is None and coord.PLUS():
+                continue        # relative to something we can't locate
+            pt = self._get_coord(coord, reference, interval)
+            if pt is not None:
+                path_points.append(pt)
+                path_intervals.append(self._get_coord_interval(coord))
 
     # ------------------------------------------------------------------
     # Inline node emission
     # ------------------------------------------------------------------
 
     def _emit_node_inline(self, ctx: TikzParser.Node_inlineContext,
-                          position: QPointF | None, style: dict):
+                          position: QPointF | None, style: dict,
+                          base: QPointF | None = None,
+                          base_interval: tuple[int, int] | None = None):
         """
         Emit an inline node  node [opts] {label}.
         """
@@ -745,7 +794,7 @@ class TikzVisitor(TikzParserVisitor):
         # Position: from  at (x,y)  if present, else the accumulated path point
         pt = position
         if ctx.AT() and ctx.coordinate():
-            pt = self._get_coord(ctx.coordinate())
+            pt = self._get_coord(ctx.coordinate(), base, base_interval)
 
         if pt is None:
             return

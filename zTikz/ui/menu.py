@@ -1,6 +1,7 @@
 from PyQt6.QtWidgets import QMenuBar
 from PyQt6.QtGui import QAction, QKeySequence
 import os
+from zTikz import __version__
 from zTikz.utils.translations import tr, set_language
 from zTikz.utils.theme import get_icon
 
@@ -439,7 +440,7 @@ def _show_about_dialog(main_window):
     title_label = QLabel("<h2>zTikz Editor</h2>")
     info_layout.addWidget(title_label)
 
-    version_label = QLabel(f"<b>{tr('Version:')}</b> 1.0")
+    version_label = QLabel(f"<b>{tr('Version:')}</b> {__version__}")
     info_layout.addWidget(version_label)
 
     author_label = QLabel(f"<b>{tr('Author:')}</b> Paulo Loma Marconi")

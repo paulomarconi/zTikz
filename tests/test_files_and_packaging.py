@@ -101,7 +101,7 @@ class PackagingTests(unittest.TestCase):
 
     def test_requirements_txt_is_valid_pip_format(self):
         self.assertEqual(self.read("requirements.txt").split(),
-                         ["PyQt6", "PyMuPDF", "antlr4-python3-runtime==4.13.2"])
+                         ["PyQt6", "PyMuPDF>=1.24.3", "antlr4-python3-runtime==4.13.2"])
 
     def test_no_pdf2image_or_poppler_dependency_left(self):
         offenders = []
@@ -112,6 +112,13 @@ class PackagingTests(unittest.TestCase):
             if "pdf2image" in text or "poppler" in text:
                 offenders.append(os.path.relpath(path, ROOT))
         self.assertEqual(offenders, [])
+
+    def test_pymupdf_is_not_imported_by_its_deprecated_name(self):
+        # PyMuPDF 2 warns that "import fitz" will stop working
+        for path in self.project_text_files():
+            if path.endswith(".py"):
+                with open(path, encoding="utf-8") as f:
+                    self.assertNotRegex(f.read(), r"\b(import|from) fitz\b", path)
 
     def test_default_preamble_is_covered_by_the_packaging_globs(self):
         self.assertTrue(os.path.exists(os.path.join(ROOT, "zTikz", "resources", "preamble.default.tex")))
@@ -144,7 +151,7 @@ class RecompileSnippetsTests(WindowTestCase):
 @requires_pdflatex
 class ThumbnailGeneratorTests(TempDirMixin, unittest.TestCase):
     def test_generates_transparent_pngs_with_pymupdf(self):
-        import fitz
+        import pymupdf
         base = self.make_temp_dir()
         os.makedirs(os.path.join(base, "utils"))
         os.makedirs(os.path.join(base, "resources"))
@@ -162,7 +169,7 @@ class ThumbnailGeneratorTests(TempDirMixin, unittest.TestCase):
 
         self.assertEqual(result.returncode, 0, result.stderr)
         for name in ("diagonal_line.png", "filled_circle.png"):
-            pix = fitz.Pixmap(os.path.join(base, "resources", "snippets_icons", name))
+            pix = pymupdf.Pixmap(os.path.join(base, "resources", "snippets_icons", name))
             self.assertTrue(pix.alpha, name)
             self.assertTrue(any(pix.samples[3::4]), f"{name} is fully transparent")
 

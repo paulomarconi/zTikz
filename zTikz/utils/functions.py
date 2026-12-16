@@ -9,9 +9,9 @@ import time
 from types import SimpleNamespace
 
 from PyQt6.QtWidgets import QFileDialog
-from PyQt6.QtCore import Qt, QEventLoop, QProcess, QProcessEnvironment, QTimer
+from PyQt6.QtCore import Qt, QEventLoop, QIODevice, QProcess, QProcessEnvironment, QSaveFile, QTimer
 from PyQt6.QtGui import QPixmap, QTextCursor
-import fitz
+import pymupdf
 
 # Note: tikz_parser is defined in tikz_parser.py, so we import it here.
 from zTikz.parser.parser import tikz_parser
@@ -32,6 +32,19 @@ def read_text_file(path):
     except UnicodeDecodeError:
         with open(path, "r", encoding="cp1252", errors="replace") as f:
             return f.read()
+
+
+def write_text_file(path, text):
+    """Write a UTF-8 text file completely or not at all: an error or a crash halfway leaves
+    the previous version of the file as it was. Raises OSError if it can't be written."""
+    file = QSaveFile(path)
+    # Where no new file may be created next to it, overwrite the file itself
+    file.setDirectWriteFallback(True)
+    if not file.open(QIODevice.OpenModeFlag.WriteOnly | QIODevice.OpenModeFlag.Text):
+        raise OSError(file.errorString())
+    file.write(text.encode("utf-8"))
+    if not file.commit():
+        raise OSError(file.errorString())
 
 
 def refresh_overlay_layers(self):
@@ -91,8 +104,7 @@ def save_preamble(self):
     try:
         preamble_path = app_paths.user_preamble_path()
         os.makedirs(os.path.dirname(preamble_path), exist_ok=True)
-        with open(preamble_path, 'w', encoding='utf-8') as file:
-            file.write(self.preamble_editor.toPlainText())
+        write_text_file(preamble_path, self.preamble_editor.toPlainText())
     except OSError as e:
         self.output.appendPlainText("\n" + tr("Could not save the preamble:") + f" {e}")
         return
@@ -122,35 +134,54 @@ def open_file(self):
 
     file_path, _ = QFileDialog.getOpenFileName(self, "Open File", "", "TikZ/TeX Files (*.tex *.tikz);;All Files (*)")
     if file_path:
-        content = read_text_file(file_path)
-        self.editor.setPlainText(content)
-        self.editor.document().setModified(False)
-        self.current_file_path = file_path
-        self.update_window_title()
+        self.load_file(file_path)
 
+def load_file(self, file_path, sync_tree=True):
+    """Load a file into the editor. Returns False (and says why) if it can't be read.
+    Callers deal with unsaved changes first."""
+    file_path = os.path.abspath(file_path)
+    try:
+        content = read_text_file(file_path)
+    except OSError as e:
+        self.output.appendPlainText("\n" + tr("Could not open the file:") + f" {e}")
+        return False
+    self.editor.setPlainText(content)
+    self.editor.document().setModified(False)
+    self.current_file_path = file_path
+    self.update_window_title()
+
+    if sync_tree:
         # Sync the tree view to this file's folder
         folder = os.path.dirname(file_path)
         self._update_path_ui(folder)
         self._add_to_history(folder)
+    return True
 
 def save_file(self):
-    if hasattr(self, 'current_file_path') and self.current_file_path:
-        with open(self.current_file_path, "w", encoding="utf-8") as file:
-            file.write(self.editor.toPlainText())
-        self.editor.document().setModified(False)
-        self.update_window_title()
-    else:
-        self.save_as_file()
+    """Save to the current file, or ask for one. Returns whether the text was saved."""
+    if getattr(self, 'current_file_path', None):
+        return _save_to(self, self.current_file_path)
+    return self.save_as_file()
 
 def save_as_file(self):
     from PyQt6.QtWidgets import QFileDialog
     file_path, _ = QFileDialog.getSaveFileName(self, "Save File As", "", "TikZ/TeX Files (*.tex *.tikz);;All Files (*)")
-    if file_path:
-        with open(file_path, "w", encoding="utf-8") as file:
-            file.write(self.editor.toPlainText())
-        self.editor.document().setModified(False)
-        self.current_file_path = file_path
-        self.update_window_title()
+    return bool(file_path) and _save_to(self, file_path)
+
+def _save_to(self, file_path):
+    from PyQt6.QtWidgets import QMessageBox
+    try:
+        write_text_file(file_path, self.editor.toPlainText())
+    except OSError as e:
+        QMessageBox.critical(
+            self, tr("Could not save the file"),
+            f"{file_path}\n\n{e}\n\n" +
+            tr("Your text is still open in zTikz. Use Save As to save it somewhere else."))
+        return False
+    self.editor.document().setModified(False)
+    self.current_file_path = file_path
+    self.update_window_title()
+    return True
 
 def confirm_discard_changes(self):
     """Ask what to do with unsaved changes. Returns True if it is safe to continue
@@ -172,9 +203,8 @@ def confirm_discard_changes(self):
     if reply == QMessageBox.StandardButton.Cancel:
         return False
     if reply == QMessageBox.StandardButton.Save:
-        self.save_file()
-        # The Save As dialog may have been cancelled, leaving the document modified.
-        return not self.editor.document().isModified()
+        # False if the Save As dialog was cancelled or the file couldn't be written
+        return self.save_file()
     return True
 
 
@@ -231,7 +261,7 @@ def export_image(self):
             if ext == '.pdf':
                 shutil.copyfile(pdf_file, file_path)
             else:
-                doc = fitz.open(pdf_file)
+                doc = pymupdf.open(pdf_file)
                 try:
                     svg = doc[0].get_svg_image()
                 finally:
@@ -801,11 +831,11 @@ def _finish_compile(self, job, returncode):
     # Using PyMuPDF to convert the pdf to an image with a transparent background
     t_raster = job.t_latex_done
     try:
-        doc = fitz.open(job.pdf_file)
+        doc = pymupdf.open(job.pdf_file)
         try:
             page = doc[0]
             # 600 DPI is a scale of 600/72 = 8.333
-            matrix = fitz.Matrix(8.333, 8.333)
+            matrix = pymupdf.Matrix(8.333, 8.333)
             pix = page.get_pixmap(matrix=matrix, alpha=True)
         finally:
             # Release the file handle: Windows can't replace an open PDF.
@@ -1022,21 +1052,8 @@ def update_tikz_code(self):
         if not old_code:
             old_code = self.editor.toPlainText()
         
-        # First, match newly drawn shapes with existing parsed shapes to copy intervals
-        # This ensures updates go to existing code instead of appending new commands
-        # Only match shapes that are marked as newly drawn (not all shapes)
-        parsed_shapes = getattr(self.parser, 'last_parsed_shapes', [])
-        newly_drawn_indices = getattr(self.canvas, 'newly_drawn_indices', set())
-        
-        has_newly_drawn = len(newly_drawn_indices) > 0
-        
-        if parsed_shapes and newly_drawn_indices:
-            self.canvas.shapes = self.parser.match_intervals_for_drawn_shapes(
-                self.canvas.shapes, 
-                parsed_shapes,
-                newly_drawn_indices
-            )
-        
+        has_newly_drawn = len(getattr(self.canvas, 'newly_drawn_indices', set())) > 0
+
         # Delegate the actual string replacement and formatting to the parser
         deleted_cmd_intervals = getattr(self.canvas, 'deleted_cmd_intervals', [])
         tikz_code = self.parser.update_code(

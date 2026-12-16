@@ -1,7 +1,13 @@
 # -*- mode: python ; coding: utf-8 -*-
+# Builds a folder (dist/zTikz) holding the program and everything it needs. A folder starts much
+# faster than a single .exe, which unpacks itself on every launch. On Windows, installer/build.ps1
+# runs this and wraps the folder into a setup program.
+import os
+import re
 import sys
 
-block_cipher = None
+with open(os.path.join(SPECPATH, 'zTikz', '__init__.py'), encoding='utf-8') as f:
+    version = re.search(r'__version__ = "([^"]+)"', f.read()).group(1)
 
 datas = [
     ('zTikz/resources/*.json', 'zTikz/resources'),
@@ -9,60 +15,62 @@ datas = [
     ('zTikz/resources/*.tex', 'zTikz/resources'),
     ('zTikz/resources/icons/*', 'zTikz/resources/icons'),
     ('zTikz/resources/snippets_icons/*', 'zTikz/resources/snippets_icons'),
-    ('zTikz/antlr/*.g4', 'zTikz/antlr'),
-    ('zTikz/antlr/*.interp', 'zTikz/antlr'),
-    ('zTikz/antlr/*.tokens', 'zTikz/antlr'),
 ]
+
+# Optional extras of PyMuPDF and PyInstaller hooks that zTikz never uses. They are picked up
+# only because a conda base environment happens to contain them.
+excludes = ['numpy', 'PIL', 'lxml', 'fontTools', 'brotlicffi', 'tkinter', 'pdf2image']
+
+icon = None
+version_info = None
+if sys.platform == 'win32':
+    from PyInstaller.utils.win32.versioninfo import (
+        VSVersionInfo, FixedFileInfo, StringFileInfo, StringTable, StringStruct, VarFileInfo, VarStruct)
+    icon = 'installer/zTikz.ico'
+    numbers = tuple(([int(n) for n in re.findall(r'\d+', version)] + [0, 0, 0, 0])[:4])
+    version_info = VSVersionInfo(
+        ffi=FixedFileInfo(filevers=numbers, prodvers=numbers),
+        kids=[
+            StringFileInfo([StringTable('040904B0', [
+                StringStruct('CompanyName', 'Paulo Loma Marconi'),
+                StringStruct('FileDescription', 'zTikz'),
+                StringStruct('FileVersion', version),
+                StringStruct('LegalCopyright', 'Paulo Loma Marconi. GNU GPL v3.'),
+                StringStruct('OriginalFilename', 'zTikz.exe'),
+                StringStruct('ProductName', 'zTikz'),
+                StringStruct('ProductVersion', version),
+            ])]),
+            VarFileInfo([VarStruct('Translation', [0x0409, 1200])]),
+        ])
 
 a = Analysis(
     ['zTikz_run.py'],
     pathex=[],
-    binaries=[],
     datas=datas,
-    hiddenimports=[
-        'PyQt6.QtCore', 
-        'PyQt6.QtGui', 
-        'PyQt6.QtWidgets', 
-        'fitz', 
-        'antlr4'
-    ],
-    hookspath=[],
-    hooksconfig={},
-    runtime_hooks=['hide_console_hook.py'],
-    excludes=[],
-    win_no_prefer_redirects=False,
-    win_private_assemblies=False,
-    cipher=block_cipher,
-    noarchive=False,
+    hiddenimports=['pymupdf', 'antlr4'],
+    excludes=excludes,
 )
-pyz = PYZ(a.pure, a.zipped_data, cipher=block_cipher)
+pyz = PYZ(a.pure)
 
 exe = EXE(
     pyz,
     a.scripts,
-    a.binaries,
-    a.zipfiles,
-    a.datas,
     [],
+    exclude_binaries=True,
     name='zTikz',
-    debug=False,
-    bootloader_ignore_signals=False,
-    strip=False,
-    upx=True,
-    upx_exclude=[],
-    runtime_tmpdir=None,
     console=False,
-    disable_windowed_traceback=False,
+    upx=False,              # compressed programs often trigger antivirus false alarms
     argv_emulation=(sys.platform == 'darwin'),
-    target_arch=None,
-    codesign_identity=None,
-    entitlements_file=None,
+    icon=icon,
+    version=version_info,
 )
+coll = COLLECT(exe, a.binaries, a.datas, name='zTikz', upx=False)
 
 if sys.platform == 'darwin':
     app = BUNDLE(
-        exe,
+        coll,
         name='zTikz.app',
         icon=None,
+        version=version,
         bundle_identifier='com.paulomarconi.ztikz',
     )

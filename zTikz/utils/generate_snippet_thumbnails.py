@@ -3,7 +3,7 @@ import json
 import subprocess
 import re
 import shutil
-import fitz  # PyMuPDF
+import pymupdf
 
 def sanitize_filename(name):
     # Keep only alphanumeric characters and safe punctuation
@@ -77,12 +77,12 @@ def generate_thumbnails():
                 )
                 
                 if os.path.exists(pdf_file):
-                    doc = fitz.open(pdf_file)
+                    doc = pymupdf.open(pdf_file)
                     try:
                         if doc.page_count:
                             # Qt scales the icon via setIconSize; the preview package already crops it tight.
                             scale = 300 / 72  # 300 DPI
-                            doc[0].get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=True).save(png_path)
+                            doc[0].get_pixmap(matrix=pymupdf.Matrix(scale, scale), alpha=True).save(png_path)
                         else:
                             print(f"Failed to convert PDF to PNG for {name}")
                     finally:

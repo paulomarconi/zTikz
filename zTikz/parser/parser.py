@@ -43,7 +43,36 @@ from zTikz.antlr.TikzLexer import TikzLexer
 from zTikz.antlr.TikzParser import TikzParser
 
 # ---------- Our custom visitor ----------
-from zTikz.parser.tikz_visitor import TikzVisitor
+from zTikz.parser.tikz_visitor import TikzVisitor, UNIT_CM
+
+# A number with an optional length unit, as written in TikZ code
+_NUMBER_WITH_UNIT = re.compile(r'(-?(?:\d+(?:\.\d*)?|\.\d+))(?:\s*(' + '|'.join(UNIT_CM) + r')\b)?')
+
+
+def _format_number(value: float) -> str:
+    """Up to 4 decimals, without trailing zeros."""
+    text = f"{value:.4f}".rstrip('0').rstrip('.')
+    return '0' if text == '-0' else text
+
+
+def _replace_numbers(text: str, old_values, new_values) -> str:
+    """Replace the numbers in text that changed and leave everything else as it was written.
+    Values are in cm (or degrees); a number with a unit is written back in that unit."""
+    values = iter(zip(old_values, new_values))
+
+    def replace(match):
+        old, new = next(values, (None, None))
+        if old is None or abs(new - old) < 1e-6:
+            return match.group(0)
+        factor = UNIT_CM[match.group(2)] if match.group(2) else 1.0
+        return _format_number(new / factor) + match.group(0)[len(match.group(1)):]
+
+    return _NUMBER_WITH_UNIT.sub(replace, text)
+
+
+def _nearest_angle(angle: float, reference: float) -> float:
+    """The same direction as angle (degrees), in the turn closest to reference."""
+    return angle + 360 * round((reference - angle) / 360)
 
 
 class CanvasShapeList(list):
@@ -51,12 +80,15 @@ class CanvasShapeList(list):
     A custom list subclass that behaves exactly like a regular Python list
     (so canvas.py can iterate and modify it without issues), but secretly
     carries the AST character intervals for the coordinates.
+
+    original holds the points as parsed, to tell what the user has moved since. Shapes drawn on
+    the canvas are plain lists: only shapes that exist in the code have a cmd_interval.
     """
-    def __init__(self, elements, intervals=None, is_new=False, cmd_interval=None):
+    def __init__(self, elements, intervals=None, cmd_interval=None):
         super().__init__(elements)
         self.intervals = intervals or []
-        self.is_new = is_new
         self.cmd_interval = cmd_interval
+        self.original = tuple(self[:-1])
 
 
 @dataclass
@@ -141,6 +173,9 @@ class tikz_parser:
         self.last_errors: list[tuple[int, int, str]] = []
         self._pending_errors: list[tuple[int, int, str]] = []
 
+        # How each coordinate of last_code is written, by character interval
+        self._coord_tokens: dict = {}
+
         # Default style helpers (kept for backward compat with canvas.py)
         self.default_line_width = 1.0
         self.default_color = QColor(0, 0, 0)
@@ -171,7 +206,8 @@ class tikz_parser:
 
         # ---- ANTLR4 lexer + parser ----
         try:
-            shapes = self._antlr_parse(code_to_parse)
+            offset = len(r'\begin{tikzpicture}') + 1 if is_wrapped else 0  # +1 for the newline
+            shapes = self._antlr_parse(code_to_parse, offset)
 
             # The wrapper adds a line at the top and bottom; report lines of the code the
             # user wrote (errors cascading onto the wrapper are attributed to the last line).
@@ -179,23 +215,11 @@ class tikz_parser:
             user_lines = tikz_code.count("\n") + 1
             self.last_errors = [(min(max(1, line - line_offset), user_lines), col, msg)
                                 for line, col, msg in self._pending_errors]
-
-            # If wrapped, subtract the offset from all intervals to match the original unwrapped code
-            if is_wrapped:
-                offset = len(r'\begin{tikzpicture}') + 1 # +1 for the newline
-                for shape in shapes:
-                    if 'intervals' in shape:
-                        new_intervals = []
-                        for interval in shape['intervals']:
-                            if interval:
-                                new_intervals.append((interval[0] - offset, interval[1] - offset))
-                            else:
-                                new_intervals.append(None)
-                        shape['intervals'] = new_intervals
         except Exception as exc:
-            # If parsing completely fails (very malformed code), return cached
+            # Never keep the shapes of older code: their positions would point at the wrong text
             logging.warning(f"tikz_parser.parse() failed: {exc}")
-            shapes = list(self._cached_shapes)
+            shapes = []
+            self._coord_tokens = {}
             self.last_errors = [(1, 0, str(exc))]
 
         # ---- Update cache ----
@@ -228,7 +252,7 @@ class tikz_parser:
 
         return scope_pattern.sub(repl, code)
 
-    def _antlr_parse(self, code: str) -> list:
+    def _antlr_parse(self, code: str, offset: int = 0) -> list:
         """
         Run the ANTLR4 lexer + parser and extract shapes via the visitor.
         Returns a list of shape dicts.
@@ -256,12 +280,14 @@ class tikz_parser:
         # Walk tree with visitor
         visitor = TikzVisitor(
             scaling=self.scaling,
-            canvas_height=self.canvas_height
+            canvas_height=self.canvas_height,
+            offset=offset
         )
         visitor.visit(tree)
 
         # Propagate tikz_scale so callers can read it
         self.tikz_scale = visitor.tikz_scale
+        self._coord_tokens = visitor.coord_tokens
 
         # Lexer and parser errors, in source order
         self._pending_errors = sorted(lex_err_listener.details + err_listener.details)
@@ -476,7 +502,7 @@ class tikz_parser:
                 entry = list(int_pts) + ["arc"]
                 
                 csl = CanvasShapeList(entry, intervals, cmd_interval=cmd_interval)
-                csl.is_relative = shape.get('is_relative', False)
+                csl.angles = (shape['start_angle'], shape['end_angle'])
                 canvas_shapes.append(csl)
 
             elif t in ('path', 'line', 'parabola') and len(int_pts) >= 2:
@@ -486,11 +512,6 @@ class tikz_parser:
 
             elif t == 'smooth_curve' and len(int_pts) >= 2:
                 entry = list(int_pts) + ["smooth_curve"]
-                canvas_shapes.append(CanvasShapeList(entry, intervals, cmd_interval=cmd_interval))
-
-            elif t == 'bezier' and len(int_pts) >= 4:
-                # Represent bezier as a path for now
-                entry = [int_pts[0], int_pts[3]] + ["path"]
                 canvas_shapes.append(CanvasShapeList(entry, intervals, cmd_interval=cmd_interval))
 
             elif t == 'grid' and len(int_pts) >= 2:
@@ -508,312 +529,148 @@ class tikz_parser:
                 canvas_shapes.append(CanvasShapeList(entry, intervals, cmd_interval=cmd_interval))
 
         return canvas_shapes
+
     def update_code(self, old_code: str, canvas_shapes: list, scale_factor: float = 1.0, deleted_cmd_intervals: list = None) -> str:
         """
-        Updates the original TikZ code by replacing modified coordinates in-place 
-        using AST character intervals, preserving all options and formatting.
-        New shapes drawn by the user are appended before \\end{tikzpicture}.
+        Return old_code with what the user did on the canvas applied to it: shapes moved or
+        resized, deleted, or drawn (appended before \\end{tikzpicture}).
+
+        Only numbers that really changed are rewritten. Everything else, including units,
+        relative and polar coordinates, options and spacing, stays exactly as it was written.
         """
-        import math
-        replacements = []
-        new_commands = []
-        
-        if deleted_cmd_intervals is None:
-            deleted_cmd_intervals = []
-            
-        for start, stop in deleted_cmd_intervals:
-            if stop + 1 < len(old_code) and old_code[stop + 1] == '\n':
-                replacements.append((start, stop + 1, ""))
-            else:
+        replacements = []       # (start, stop, text)
+        # Positions are only valid in the code they were parsed from
+        if old_code == self.last_code:
+            replacements = self._edits_for_moved_shapes(old_code, canvas_shapes)
+
+            deleted = deleted_cmd_intervals or []
+            replacements = [r for r in replacements
+                            if not any(start <= r[0] and r[1] <= stop for start, stop in deleted)]
+            for start, stop in deleted:
+                if stop + 1 < len(old_code) and old_code[stop + 1] == '\n':
+                    stop += 1
                 replacements.append((start, stop, ""))
-        
-        # Effective scaling factor accounts for both TikZ [scale=] and base scaling.
-        # scale_factor (zoom) is NOT used here because canvas points are already unscaled.
-        eff_scale = self.scaling * self.tikz_scale
-
-        def _fmt(val: float) -> str:
-            """Format number up to 4 decimal places, stripping trailing zeros for cleaner code."""
-            s = f"{val:.4f}"
-            if '.' in s:
-                s = s.rstrip('0').rstrip('.')
-            return s
-
-        def _format_replacement(start: int, stop: int, text: str) -> str:
-            """Preserve outer parentheses around intervals when the original AST text had them."""
-            if 0 <= start < len(old_code) and 0 <= stop < len(old_code):
-                if old_code[start] == '(' and old_code[stop] == ')' and not (text.startswith('(') and text.endswith(')')):
-                    return f'({text})'
-            return text
-        
-        for shape in canvas_shapes:
-            shape_type = shape[-1]
-            
-            # If the shape has intervals, it was parsed from the AST and can be updated in-place
-            intervals = getattr(shape, 'intervals', [])
-            if intervals:
-                points = shape[:-1]
-
-                if shape_type == "rectangle" and len(intervals) >= 2:
-                    for i in range(2):
-                        if i < len(points) and intervals[i]:
-                            start, stop = intervals[i]
-                            p_x = _fmt(points[i].x() / eff_scale)
-                            p_y = _fmt(-points[i].y() / eff_scale)
-                            replacements.append((start, stop, f"({p_x}, {p_y})"))
-
-                elif shape_type == "circle" and len(intervals) >= 2:
-                    # intervals[0] is center coord, intervals[1] is radius number
-                    if intervals[0]:
-                        c_x = _fmt(points[0].x() / eff_scale)
-                        c_y = _fmt(-points[0].y() / eff_scale)
-                        replacements.append((intervals[0][0], intervals[0][1], f"({c_x}, {c_y})"))
-                    if intervals[1]:
-                        # Recompute radius from center and edge point
-                        p1_x, p1_y = points[0].x() / eff_scale, points[0].y() / eff_scale
-                        p2_x, p2_y = points[1].x() / eff_scale, points[1].y() / eff_scale
-                        radius = _fmt(math.hypot(p1_x - p2_x, p1_y - p2_y))
-                        replacements.append((intervals[1][0], intervals[1][1], _format_replacement(intervals[1][0], intervals[1][1], f"{radius}")))
-
-                elif shape_type == "ellipse" and len(intervals) >= 2:
-                    # intervals[0] is center, intervals[1] is (rx and ry) numberunit block
-                    if intervals[0]:
-                        c_x = _fmt(points[0].x() / eff_scale)
-                        c_y = _fmt(-points[0].y() / eff_scale)
-                        replacements.append((intervals[0][0], intervals[0][1], f"({c_x}, {c_y})"))
-                    if intervals[1]:
-                        p1_x, p1_y = points[0].x() / eff_scale, points[0].y() / eff_scale
-                        p2_x, p2_y = points[1].x() / eff_scale, points[1].y() / eff_scale
-                        rx = _fmt(abs(p2_x - p1_x))
-                        ry = _fmt(abs(p2_y - p1_y))
-                        replacements.append((intervals[1][0], intervals[1][1], _format_replacement(intervals[1][0], intervals[1][1], f"{rx} and {ry}")))
-
-                elif shape_type in ("path", "smooth_curve", "arrow_path", "node"):
-                    # For paths and nodes, we have intervals for each coordinate/point
-                    for i in range(min(len(intervals), len(points))):
-                        if intervals[i]:
-                            start, stop = intervals[i]
-                            p_x = _fmt(points[i].x() / eff_scale)
-                            p_y = _fmt(-points[i].y() / eff_scale)
-                            replacements.append((start, stop, f"({p_x}, {p_y})"))
-
-                elif shape_type == "arc" and len(intervals) >= 2:
-                    # Canvas shapes: [center, start, end, "arc"]
-                    c_x = points[0].x() / eff_scale
-                    c_y = points[0].y() / eff_scale
-                    s_x = points[1].x() / eff_scale
-                    s_y = points[1].y() / eff_scale
-                    e_x = points[2].x() / eff_scale
-                    e_y = points[2].y() / eff_scale
-                    
-                    is_relative = getattr(shape, 'is_relative', False)
-                    
-                    # Determine intervals
-                    if is_relative or len(intervals) >= 3:
-                        c_int, s_int, a_int = intervals[0], intervals[1], intervals[2]
-                    else:
-                        c_int = None
-                        s_int, a_int = intervals[0], intervals[1]
-                        
-                    # If the user provided a center, we always auto-format the start point as polar (++(angle:radius)) 
-                    # so that it is editable in the polar grid just like the end point.
-                    if c_int or is_relative:
-                        if c_int:
-                            # Use typed_center_pt (shape[3]) if available, else mathematical center (shape[0])
-                            if len(points) >= 5:
-                                c_x_c = points[3].x() / eff_scale
-                                c_y_c = points[3].y() / eff_scale
-                            else:
-                                c_x_c, c_y_c = c_x, c_y
-                            c_x_fmt = _fmt(c_x_c)
-                            c_y_fmt = _fmt(-c_y_c)
-                            replacements.append((c_int[0], c_int[1], f"({c_x_fmt}, {c_y_fmt})"))
-                        
-                        c_x_u, c_y_u = c_x, -c_y
-                        s_x_u, s_y_u = s_x, -s_y
-                        e_x_u, e_y_u = e_x, -e_y
-                        
-                        radius = _fmt(math.hypot(s_x_u - c_x_u, s_y_u - c_y_u))
-                        start_angle = _fmt(math.degrees(math.atan2(s_y_u - c_y_u, s_x_u - c_x_u)))
-                        end_angle = _fmt(math.degrees(math.atan2(e_y_u - c_y_u, e_x_u - c_x_u)))
-                        
-                        if s_int:
-                            replacements.append((s_int[0], s_int[1], f"++({start_angle}:{radius})"))
-                        if a_int:
-                            replacements.append((a_int[0], a_int[1], f"arc ({start_angle}:{end_angle}:{radius})"))
-                    else:
-                        if s_int:
-                            s_x_fmt = _fmt(s_x)
-                            s_y_fmt = _fmt(-s_y)
-                            replacements.append((s_int[0], s_int[1], f"({s_x_fmt}, {s_y_fmt})"))
-                        
-                        if a_int:
-                            c_x_u, c_y_u = c_x, -c_y
-                            s_x_u, s_y_u = s_x, -s_y
-                            e_x_u, e_y_u = e_x, -e_y
-                            
-                            radius = _fmt(math.hypot(s_x_u - c_x_u, s_y_u - c_y_u))
-                            start_angle = _fmt(math.degrees(math.atan2(s_y_u - c_y_u, s_x_u - c_x_u)))
-                            end_angle = _fmt(math.degrees(math.atan2(e_y_u - c_y_u, e_x_u - c_x_u)))
-                            
-                            replacements.append((a_int[0], a_int[1], f"arc ({start_angle}:{end_angle}:{radius})"))
-
-            else:
-                # This is a brand new shape drawn on the canvas, missing AST metadata
-                if shape_type == "rectangle":
-                    p1_x, p1_y = _fmt(shape[0].x() / eff_scale), _fmt(-shape[0].y() / eff_scale)
-                    p2_x, p2_y = _fmt(shape[1].x() / eff_scale), _fmt(-shape[1].y() / eff_scale)
-                    new_commands.append(f"\\draw ({p1_x},{p1_y}) rectangle ({p2_x},{p2_y});\n")
-                elif shape_type == "circle":
-                    c_x, c_y = _fmt(shape[0].x() / eff_scale), _fmt(-shape[0].y() / eff_scale)
-                    p1_x, p1_y = shape[1].x() / eff_scale, shape[1].y() / eff_scale
-                    radius = _fmt(math.hypot(shape[0].x() / eff_scale - p1_x, shape[0].y() / eff_scale - p1_y))
-                    new_commands.append(f"\\draw ({c_x},{c_y}) circle ({radius});\n")
-                elif shape_type == "ellipse":
-                    p1_x, p1_y = _fmt(shape[0].x() / eff_scale), _fmt(-shape[0].y() / eff_scale)
-                    p2_x, p2_y = shape[1].x() / eff_scale, shape[1].y() / eff_scale
-                    rx, ry = _fmt(abs(p2_x - shape[0].x() / eff_scale)), _fmt(abs(p2_y - shape[0].y() / eff_scale))
-                    new_commands.append(f"\\draw ({p1_x},{p1_y}) ellipse ({rx} and {ry});\n")
-                elif shape_type == "path":
-                    pts = [f"({_fmt(p.x()/eff_scale)},{_fmt(-p.y()/eff_scale)})" for p in shape[:-1]]
-                    cmd = r"\draw " + " -- ".join(pts) + ";\n"
-                    new_commands.append(cmd)
-                elif shape_type == "smooth_curve":
-                    pts = [f"({_fmt(p.x()/eff_scale)},{_fmt(-p.y()/eff_scale)})" for p in shape[:-1]]
-                    cmd = r"\draw plot[smooth, tension=.7] coordinates {" + " ".join(pts) + "};\n"
-                    new_commands.append(cmd)
-                elif shape_type == "arc":
-                    c_x_u = shape[0].x() / eff_scale
-                    c_y_u = -shape[0].y() / eff_scale
-                    s_x_u = shape[1].x() / eff_scale
-                    s_y_u = -shape[1].y() / eff_scale
-                    e_x_u = shape[2].x() / eff_scale
-                    e_y_u = -shape[2].y() / eff_scale
-                    radius = _fmt(math.hypot(s_x_u - c_x_u, s_y_u - c_y_u))
-                    start_angle = _fmt(math.degrees(math.atan2(s_y_u - c_y_u, s_x_u - c_x_u)))
-                    end_angle = _fmt(math.degrees(math.atan2(e_y_u - c_y_u, e_x_u - c_x_u)))
-                    c_x, c_y = _fmt(c_x_u), _fmt(c_y_u)
-                    new_commands.append(f"\\draw ({c_x}, {c_y}) ++({start_angle}:{radius}) arc ({start_angle}:{end_angle}:{radius});\n")
-
-        # Filter out replacements that fall completely within another replacement
-        # (e.g. modifying a coordinate inside a command that is being deleted).
-        # We only consider it "inside" if it is STRICTLY smaller in at least one dimension,
-        # so identical intervals don't mutually destruct.
-        valid_replacements = []
-        for r in replacements:
-            start, stop, text = r
-            is_inside = False
-            for other_r in replacements:
-                if r is other_r:
-                    continue
-                ostart, ostop, _ = other_r
-                if ostart <= start and ostop >= stop and (ostart != start or ostop != stop):
-                    is_inside = True
-                    break
-            if not is_inside:
-                valid_replacements.append(r)
-
-        # Sort replacements: right-to-left (by start descending).
-        # For tied starts, prioritize actual changes to the text over no-ops.
-        # This handles cases where multiple shapes (e.g. arc and path) share intervals,
-        # and one was modified while the other was not.
-        valid_replacements.sort(key=lambda x: (x[0], 1 if old_code[x[0]:x[1]+1] != x[2] else 0), reverse=True)
 
         new_code = old_code
-        applied_starts = set()
-        for start, stop, text in valid_replacements:
-            if start in applied_starts:
-                continue
-            applied_starts.add(start)
+        for start, stop, text in sorted(replacements, reverse=True):
             new_code = new_code[:start] + text + new_code[stop + 1:]
-            
-        # Append new commands before \end{tikzpicture}
+
+        new_commands = [self._new_command(shape) for shape in canvas_shapes
+                        if getattr(shape, 'cmd_interval', None) is None]
+        new_commands = "".join(command for command in new_commands if command)
         if new_commands:
-            end_tag = r"\end{tikzpicture}"
-            idx = new_code.rfind(end_tag)
-            if idx != -1:
-                new_code = new_code[:idx] + "".join(new_commands) + new_code[idx:]
-            else:
-                new_code += "\n".join(new_commands)
-                
+            idx = new_code.rfind(r"\end{tikzpicture}")
+            if idx == -1:
+                idx = len(new_code)
+            before = new_code[:idx]
+            if before and not before.rstrip(' \t').endswith('\n'):
+                before += '\n'      # a line of its own: the previous one may end in a comment
+            new_code = before + new_commands + new_code[idx:]
         return new_code
 
-    def match_intervals_for_drawn_shapes(self, canvas_shapes: list, parsed_shapes: list, newly_drawn_indices: set = None) -> list:
-        """
-        Match newly drawn shapes (without intervals) with existing parsed shapes.
-        Copies intervals from parsed shapes to canvas shapes where they match.
-        This ensures updates go to existing code instead of appending new commands.
-        
-        Matching is done by proximity: for each newly drawn shape, find the
-        closest parsed shape of the same type and copy its intervals.
-        
-        :param canvas_shapes: List of shapes from the canvas
-        :param parsed_shapes: List of shapes parsed from the current TikZ code
-        :param newly_drawn_indices: Set of indices in canvas_shapes that are newly drawn
-        """
-        if newly_drawn_indices is None:
-            newly_drawn_indices = set()
-        
-        # Create a mapping of shape type to list of parsed shapes with their intervals
-        parsed_by_type = {}
-        for shape in parsed_shapes:
-            shape_type = shape[-1]
-            if shape_type not in parsed_by_type:
-                parsed_by_type[shape_type] = []
-            parsed_by_type[shape_type].append(shape)
-        
-        # Only match shapes that are marked as newly drawn
-        for i in newly_drawn_indices:
-            if i >= len(canvas_shapes):
+    def _edits_for_moved_shapes(self, code: str, canvas_shapes: list) -> list:
+        """The (start, stop, text) replacements that bring the code in line with moved shapes."""
+        edits = {}
+        moved = {}      # coordinate interval -> how far it was moved, in pixels
+
+        def edit_numbers(interval, old_values, new_values):
+            start, stop = interval
+            old_text = code[start:stop + 1]
+            new_text = _replace_numbers(old_text, old_values, new_values)
+            if new_text != old_text:
+                edits[interval] = new_text
+
+        for shape in canvas_shapes:
+            if getattr(shape, 'cmd_interval', None) is None:
                 continue
-                
-            canvas_shape = canvas_shapes[i]
-            intervals = getattr(canvas_shape, 'intervals', [])
-            
-            # Skip if this shape already has intervals
-            if intervals:
+            kind, points, original = shape[-1], shape[:-1], shape.original
+            deltas = [new - old for new, old in zip(points, original)]
+            if all(abs(d.x()) < 1e-6 and abs(d.y()) < 1e-6 for d in deltas):
                 continue
-            
-            shape_type = canvas_shape[-1]
-            
-            # Try to find the closest matching shape of the same type by proximity
-            if shape_type in parsed_by_type and parsed_by_type[shape_type]:
-                # Get the center/first point of the drawn shape
-                drawn_center = canvas_shape[0] if canvas_shape else None
-                
-                best_match = None
-                best_distance = float('inf')
-                
-                # Find the parsed shape with the same type that is closest to this drawn shape
-                for parsed_shape in parsed_by_type[shape_type]:
-                    parsed_center = parsed_shape[0] if parsed_shape else None
-                    
-                    if drawn_center and parsed_center:
-                        # Calculate distance between centers
-                        dx = drawn_center.x() - parsed_center.x()
-                        dy = drawn_center.y() - parsed_center.y()
-                        distance = (dx * dx + dy * dy) ** 0.5
-                        
-                        # Keep track of the closest match
-                        if distance < best_distance:
-                            best_distance = distance
-                            best_match = parsed_shape
-                
-                # If we found a reasonably close match, copy its intervals
-                if best_match is not None:
-                    parsed_intervals = getattr(best_match, 'intervals', [])
-                    if parsed_intervals:
-                        # Copy intervals from parsed shape to canvas shape
-                        canvas_shape_list = list(canvas_shape)  # Convert to regular list if needed
-                        cmd_interval = getattr(best_match, 'cmd_interval', None)
-                        
-                        # Create a CanvasShapeList with intervals
-                        new_canvas_shape = CanvasShapeList(canvas_shape_list, parsed_intervals, cmd_interval=cmd_interval)
-                        canvas_shapes[i] = new_canvas_shape
-                        
-                        # Remove this parsed shape from consideration (mark as used)
-                        parsed_by_type[shape_type].remove(best_match)
-        
-        return canvas_shapes
+            intervals = shape.intervals
+            scale = self.scaling * self.tikz_scale
+
+            # Which point each coordinate interval belongs to
+            coordinates = list(zip(intervals, deltas))
+            if kind in ("circle", "ellipse"):
+                coordinates = coordinates[:1]
+            elif kind == "arc":
+                start_delta = deltas[1]
+                coordinates = [(intervals[-2], start_delta)]
+                if len(intervals) == 3:
+                    # A typed center, where there is one, is separate from the geometric center
+                    coordinates.append((intervals[0], deltas[3] if len(deltas) > 3 else deltas[0]))
+            for interval, delta in coordinates:
+                if interval and (abs(delta.x()) > 1e-6 or abs(delta.y()) > 1e-6):
+                    moved.setdefault(interval, delta)
+                    scale = self._coord_tokens[interval].pixels_per_cm if interval in self._coord_tokens else scale
+
+            # Sizes
+            if kind == "circle" and intervals[1]:
+                old_radius, new_radius = (
+                    math.hypot(p[1].x() - p[0].x(), p[1].y() - p[0].y()) / scale for p in (original, points))
+                edit_numbers(intervals[1], [old_radius], [new_radius])
+            elif kind == "ellipse" and intervals[1]:
+                old_radii, new_radii = (
+                    [abs(p[1].x() - p[0].x()) / scale, abs(p[1].y() - p[0].y()) / scale] for p in (original, points))
+                edit_numbers(intervals[1], old_radii, new_radii)
+            elif kind == "arc":
+                def polar(p, i):
+                    dx, dy = p[i].x() - p[0].x(), p[0].y() - p[i].y()
+                    return math.degrees(math.atan2(dy, dx)), math.hypot(dx, dy) / scale
+                start_angle, radius = polar(points, 1)
+                end_angle, _ = polar(points, 2)
+                old_start, old_end = shape.angles
+                edit_numbers(intervals[-1],
+                             [old_start, old_end, polar(original, 1)[1]],
+                             [_nearest_angle(start_angle, old_start), _nearest_angle(end_angle, old_end), radius])
+
+        # Coordinates: the moved ones, and those written relative to a moved one, whose offset
+        # has to change for them to stay where they are.
+        still = QPointF(0, 0)
+        for interval, token in self._coord_tokens.items():
+            shift = moved.get(interval, still)
+            if token.relative:
+                shift = shift - moved.get(token.base_interval, still)
+            dx, dy = shift.x() / token.pixels_per_cm, -shift.y() / token.pixels_per_cm
+            if abs(dx) < 1e-6 and abs(dy) < 1e-6:
+                continue
+            a, b = token.values
+            if token.polar:
+                x = b * math.cos(math.radians(a)) + dx
+                y = b * math.sin(math.radians(a)) + dy
+                new_values = (_nearest_angle(math.degrees(math.atan2(y, x)), a), math.hypot(x, y))
+            else:
+                new_values = (a + dx, b + dy)
+            edit_numbers(interval, token.values, new_values)
+
+        return [(start, stop, text) for (start, stop), text in edits.items()]
+
+    def _new_command(self, shape: list) -> str:
+        """The TikZ command for a shape drawn on the canvas."""
+        kind = shape[-1]
+        scale = self.scaling * self.tikz_scale
+        pts = [(p.x() / scale, -p.y() / scale) for p in shape[:-1]]
+        at = [f"({_format_number(x)},{_format_number(y)})" for x, y in pts]
+
+        if kind == "rectangle":
+            return f"\\draw {at[0]} rectangle {at[1]};\n"
+        if kind == "circle":
+            return f"\\draw {at[0]} circle ({_format_number(math.dist(pts[0], pts[1]))});\n"
+        if kind == "ellipse":
+            rx, ry = abs(pts[1][0] - pts[0][0]), abs(pts[1][1] - pts[0][1])
+            return f"\\draw {at[0]} ellipse ({_format_number(rx)} and {_format_number(ry)});\n"
+        if kind == "path":
+            return "\\draw " + " -- ".join(at) + ";\n"
+        if kind == "smooth_curve":
+            return "\\draw plot[smooth, tension=.7] coordinates {" + " ".join(at) + "};\n"
+        if kind == "arc":
+            center, start, end = pts[:3]
+            radius = _format_number(math.dist(center, start))
+            start_angle, end_angle = (
+                _format_number(math.degrees(math.atan2(p[1] - center[1], p[0] - center[0]))) for p in (start, end))
+            return f"\\draw {at[0]} ++({start_angle}:{radius}) arc ({start_angle}:{end_angle}:{radius});\n"
+        return ""
 
     # ------------------------------------------------------------------
     # Legacy helper methods kept for any code that imported them directly

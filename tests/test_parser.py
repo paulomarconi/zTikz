@@ -118,8 +118,7 @@ class ParserUpdateCodeTests(unittest.TestCase):
         shapes = parser.parse_to_canvas_shapes(code, incremental=False)
         updated_code = parser.update_code(code, shapes)
 
-        self.assertIn('rectangle (10, 10)', updated_code)
-        self.assertNotIn('rectangle 10, 10', updated_code)
+        self.assertIn('rectangle (10,10)', updated_code)
 
         # Ensure the updated code still parses back into a rectangle shape
         parsed_shapes = parser.parse_to_canvas_shapes(updated_code, incremental=False)
@@ -136,9 +135,7 @@ class ParserUpdateCodeTests(unittest.TestCase):
         shapes = parser.parse_to_canvas_shapes(code, incremental=False)
         updated_code = parser.update_code(code, shapes)
 
-        self.assertIn('(0, 0)', updated_code)
-        self.assertIn('(10, 10)', updated_code)
-        self.assertIn(' -- ', updated_code)
+        self.assertIn('(0,0) -- (10,10)', updated_code)
 
         # Ensure the updated code still parses back into a path shape
         parsed_shapes = parser.parse_to_canvas_shapes(updated_code, incremental=False)
