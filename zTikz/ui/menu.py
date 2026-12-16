@@ -3,6 +3,7 @@ from PyQt6.QtGui import QAction, QKeySequence
 import os
 from zTikz import __version__
 from zTikz.utils.translations import tr, set_language
+from zTikz.utils.functions import _replace_editor_text
 from zTikz.utils.paths import resources_dir
 from zTikz.utils.theme import get_icon
 from zTikz.utils.updates import check_for_updates
@@ -170,13 +171,11 @@ def create_menu(main_window):
 
     compilation_menu.addSeparator()
 
-    def set_auto_compile(checked):
-        main_window.auto_compile_enabled = checked
-
     auto_compile_action = QAction(get_icon('auto_compile.svg'), tr("Auto compilation on code change"), main_window)
     auto_compile_action.setCheckable(True)
-    auto_compile_action.setChecked(True)
-    auto_compile_action.toggled.connect(set_auto_compile)
+    auto_compile_action.setChecked(main_window.auto_compile_enabled)
+    auto_compile_action.toggled.connect(main_window.set_auto_compile)
+    main_window.auto_compile_action = auto_compile_action
     compilation_menu.addAction(auto_compile_action)
 
     compilation_menu.addSeparator()
@@ -264,8 +263,9 @@ def _start_viewer(viewer, pdf_file):
 
 
 def _active_editor(main_window):
-    """Return whichever editor (code or preamble) currently has focus."""
-    if hasattr(main_window, 'preamble_editor') and main_window.preamble_editor.hasFocus():
+    """Return whichever editor (code or preamble) the cursor is in, also while the Find
+    dialog is in front: focusWidget() is the last widget of this window that had the focus."""
+    if main_window.focusWidget() is main_window.preamble_editor:
         return main_window.preamble_editor
     return main_window.editor
 
@@ -392,10 +392,8 @@ def _replace_all(main_window):
     replace_text = main_window._replace_input.text()
     if not find_text:
         return
-    content = editor.toPlainText()
-    new_content = content.replace(find_text, replace_text)
-    if new_content != content:
-        editor.setPlainText(new_content)
+    # Edited in place (not setPlainText), so it is one undo step and earlier history is kept
+    _replace_editor_text(editor, editor.toPlainText().replace(find_text, replace_text))
 
 
 def _show_about_dialog(main_window):

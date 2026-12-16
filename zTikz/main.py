@@ -163,12 +163,12 @@ class main_window(QMainWindow):
         if app:
             set_dark_mode(app, self._dark_mode)
         
-        # Initialize parser with a consistent configuration
+        # scaling is the number of canvas pixels per cm at 100% zoom (about 96 DPI); it never changes
         self.parser = tikz_parser(scaling=38, canvas_height=500)
         
         # Flag to prevent update loops between canvas and code
         self.updating_from_canvas = False
-        self.auto_compile_enabled = True
+        self.auto_compile_enabled = str(self.settings.value('auto_compile', True)).lower() == 'true'
         
         # Timer for debouncing updates
         self.timer = QTimer()
@@ -799,6 +799,13 @@ class main_window(QMainWindow):
             self.timer.stop()
             if getattr(self, 'auto_compile_enabled', True):
                 self.timer.start()
+
+    def set_auto_compile(self, enabled):
+        """Switch auto-compile on or off, keeping the toolbar button and the menu item in step."""
+        self.auto_compile_enabled = enabled
+        self.settings.setValue('auto_compile', enabled)
+        self.auto_compile_button.setChecked(enabled)
+        self.auto_compile_action.setChecked(enabled)
 
     def recompile_snippets(self):
         import subprocess

@@ -7,7 +7,7 @@ from PyQt6.QtCore import QPoint, QPointF, Qt
 from PyQt6.QtTest import QTest
 
 import qt_support
-from qt_support import WindowTestCase
+from qt_support import WindowTestCase, requires_pdflatex
 
 from zTikz.parser.parser import tikz_parser
 
@@ -47,6 +47,7 @@ EVERYTHING = r"""\begin{tikzpicture}
 \draw (a) -- (5,-1);
 \draw (a) circle (1);
 \draw plot[smooth, tension=.7] coordinates {(0,0) (1, 1) (2,0)};
+\draw[scale=2] (1,0) circle (1);
 \draw (0,0) grid (2,2); % (7,7) stays
 \end{tikzpicture}
 """
@@ -120,6 +121,39 @@ class MovedShapeTests(unittest.TestCase):
                    "\\begin{tikzpicture}[scale=2]\n\\draw (1,0) -- (2,1);\n\\end{tikzpicture}")
 
 
+class ScaleTests(unittest.TestCase):
+    def points(self, code):
+        drawing = Drawing(code, scaling=10)
+        return [(round(s[0].x() / 10, 4), round(s[1].x() / 10, 4)) for s in drawing.shapes]
+
+    def test_a_command_scale_ends_with_the_command(self):
+        self.assertEqual(self.points("\\draw[scale=2] (1,0) -- (2,0);\n\\draw (1,0) -- (2,0);"), [(2, 4), (1, 2)])
+
+    def test_it_multiplies_the_picture_scale(self):
+        self.assertEqual(self.points("\\begin{tikzpicture}[scale=3]\n\\draw[scale=2] (1,0) -- (2,0);\n"
+                                     "\\draw (1,0) -- (2,0);\n\\end{tikzpicture}"), [(6, 12), (3, 6)])
+
+    def test_each_picture_has_its_own_scale(self):
+        self.assertEqual(self.points("\\begin{tikzpicture}[scale=3]\n\\draw (1,0) -- (2,0);\n\\end{tikzpicture}\n"
+                                     "\\begin{tikzpicture}\n\\draw (1,0) -- (2,0);\n\\end{tikzpicture}"), [(3, 6), (1, 2)])
+
+    def test_a_node_scale_does_not_move_anything(self):
+        self.assertEqual(self.points("\\node[scale=2] at (1,0) {A};\n\\draw (1,0) -- (2,0) node[scale=3] {B};\n"
+                                     "\\draw (1,0) -- (2,0);"), [(1, 1), (2, 2), (1, 2), (1, 2)])
+
+    def test_scaled_commands_are_written_back_in_their_own_scale(self):
+        drawing = Drawing("\\draw[scale=2] (1,0) circle (1);\n\\draw (0,0) -- (1,1);")
+        drawing.move(0, 2, 0)                       # 2 cm on the canvas
+        self.assertEqual(drawing.result(), "\\draw[scale=2] (2,0) circle (1);\n\\draw (0,0) -- (1,1);")
+        drawing.move(0, 2, 0, [1])                  # make the radius 2 cm larger
+        self.assertIn("circle (2);", drawing.result())
+
+    def test_a_drawn_shape_is_not_affected_by_the_previous_command(self):
+        drawing = Drawing("\\draw[scale=2] (1,0) -- (2,0);\n")
+        drawing.shapes.append([QPointF(0, 0), QPointF(drawing.px, 0), "circle"])
+        self.assertIn("\\draw (0,0) circle (1);", drawing.result())
+
+
 class RoundTripTests(unittest.TestCase):
     def test_the_new_code_means_what_the_canvas_shows(self):
         """Move random shapes and points, then read the new code back: same picture."""
@@ -191,6 +225,51 @@ class DeleteAndDrawTests(unittest.TestCase):
     def test_positions_from_other_code_are_never_used(self):
         drawing = Drawing(self.BARE).move(0, 1, 1)
         self.assertEqual(drawing.parser.update_code("something else entirely", drawing.shapes), "something else entirely")
+
+
+
+@requires_pdflatex
+class PreviewAlignmentTests(WindowTestCase):
+    """The compiled drawing has to lie exactly under its canvas handles."""
+
+    def red_box(self):
+        """Bounding box of the red pixels of the preview, in cm from the center of the canvas."""
+        image = self.window.original_preview_pixmap.toImage().scaledToWidth(1200)
+        xs, ys = [], []
+        for y in range(image.height()):
+            for x in range(image.width()):
+                color = image.pixelColor(x, y)
+                if color.alpha() > 100 and color.red() > 150 and color.blue() < 100:
+                    xs.append(x)
+                    ys.append(y)
+        cm = self.window.pdf_logical_width / 1200 / self.window.parser.scaling
+        self.assertAlmostEqual(image.height() / 1200,
+                               self.window.pdf_logical_height / self.window.pdf_logical_width, 2)
+        return [(min(xs) - 600) * cm, (max(xs) - 600) * cm,
+                (image.height() / 2 - max(ys)) * cm, (image.height() / 2 - min(ys)) * cm]
+
+    def test_at_any_picture_scale(self):
+        for scale in (0.3, 0.7, 1, 1.5):
+            for own in (1, 2):
+                out = self.compile_code(f"\\begin{{tikzpicture}}[scale={scale}]\n"
+                                        f"\\draw[red,scale={own}] (-2,-1) rectangle (3,1.5);\n\\end{{tikzpicture}}\n")
+                self.assertIn("Compilation successful", out)
+                factor = scale * own
+                expected = [-2 * factor, 3 * factor, -1 * factor, 1.5 * factor]
+                for value, right in zip(self.red_box(), expected):
+                    self.assertAlmostEqual(value, right, delta=0.05, msg=(scale, own))
+                points = self.window.canvas.shapes[0]
+                self.assertAlmostEqual(points[1].x() / self.window.parser.scaling, 3 * factor, 3)
+
+    def test_compiling_keeps_the_canvas_as_it_is(self):
+        self.compile_code("\\draw (0,0) rectangle (2,1);")
+        shapes, scaling = self.window.canvas.shapes, self.window.parser.scaling
+        self.window.canvas.selected_shape_indices = [0]
+        self.window._last_compiled_hash = ""
+        self.window.compile_and_wait()
+        self.assertIs(self.window.canvas.shapes, shapes)
+        self.assertEqual(self.window.parser.scaling, scaling)
+        self.assertEqual(self.window.canvas.selected_shape_indices, [0])
 
 
 class MouseTests(WindowTestCase):

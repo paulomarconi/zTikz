@@ -89,6 +89,7 @@ class CanvasShapeList(list):
         self.intervals = intervals or []
         self.cmd_interval = cmd_interval
         self.original = tuple(self[:-1])
+        self.pixels_per_cm = 1.0        # set by the parser; differs between commands with [scale=...]
 
 
 @dataclass
@@ -286,7 +287,7 @@ class tikz_parser:
         visitor.visit(tree)
 
         # Propagate tikz_scale so callers can read it
-        self.tikz_scale = visitor.tikz_scale
+        self.tikz_scale = visitor.picture_scale
         self._coord_tokens = visitor.coord_tokens
 
         # Lexer and parser errors, in source order
@@ -528,6 +529,10 @@ class tikz_parser:
                 entry = [int_pts[0], int_pts[0], "node"]
                 canvas_shapes.append(CanvasShapeList(entry, intervals, cmd_interval=cmd_interval))
 
+            else:
+                continue
+            canvas_shapes[-1].pixels_per_cm = shape.get('pixels_per_cm', self.scaling * self.tikz_scale)
+
         return canvas_shapes
 
     def update_code(self, old_code: str, canvas_shapes: list, scale_factor: float = 1.0, deleted_cmd_intervals: list = None) -> str:
@@ -588,7 +593,7 @@ class tikz_parser:
             if all(abs(d.x()) < 1e-6 and abs(d.y()) < 1e-6 for d in deltas):
                 continue
             intervals = shape.intervals
-            scale = self.scaling * self.tikz_scale
+            scale = shape.pixels_per_cm
 
             # Which point each coordinate interval belongs to
             coordinates = list(zip(intervals, deltas))
@@ -603,7 +608,6 @@ class tikz_parser:
             for interval, delta in coordinates:
                 if interval and (abs(delta.x()) > 1e-6 or abs(delta.y()) > 1e-6):
                     moved.setdefault(interval, delta)
-                    scale = self._coord_tokens[interval].pixels_per_cm if interval in self._coord_tokens else scale
 
             # Sizes
             if kind == "circle" and intervals[1]:

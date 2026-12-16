@@ -143,8 +143,8 @@ def create_buttons(main_window):
     main_window.auto_compile_button.setIcon(get_icon('auto_compile.svg'))
     main_window.auto_compile_button.setToolTip(tr("Auto compilation on code change"))
     main_window.auto_compile_button.setCheckable(True)
-    main_window.auto_compile_button.setChecked(True)
-    main_window.auto_compile_button.toggled.connect(lambda checked: setattr(main_window, 'auto_compile_enabled', checked))
+    main_window.auto_compile_button.setChecked(main_window.auto_compile_enabled)
+    main_window.auto_compile_button.toggled.connect(main_window.set_auto_compile)
     layout.addWidget(main_window.auto_compile_button)
 
     main_window.show_pdf_button = QPushButton()

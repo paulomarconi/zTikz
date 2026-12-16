@@ -87,7 +87,8 @@ class TikzVisitor(TikzParserVisitor):
         self.scaling = scaling
         self.canvas_height = canvas_height
         self.offset = offset
-        self.tikz_scale = 1.0    # updated when [scale=…] is found in tikzpicture opts
+        self.picture_scale = 1.0 # [scale=…] of the (last) tikzpicture
+        self.tikz_scale = 1.0    # scale in effect: the picture's times that of the current command
         self.global_styles: dict = {}
 
         # Accumulated list of shape dicts — filled during tree walk
@@ -244,9 +245,9 @@ class TikzVisitor(TikzParserVisitor):
                 style['arrow'] = True
             elif key == 'scale':
                 try:
-                    self.tikz_scale = float(value)
-                except Exception:
-                    pass
+                    style['scale'] = float(value)
+                except ValueError:
+                    pass        # a macro or an expression
         return style
 
     def _parse_color(self, color_str: str) -> QColor:
@@ -419,9 +420,8 @@ class TikzVisitor(TikzParserVisitor):
         Parse global options (scale, etc.) then visit the body.
         """
         # Parse global tikzpicture options (e.g. [scale=2])
-        if ctx.tikz_options():
-            style = self._parse_options_ctx(ctx.tikz_options())
-            # tikz_scale is updated inside parse_style if 'scale' key is present
+        options = self._parse_options_ctx(ctx.tikz_options()) if ctx.tikz_options() else {}
+        self.picture_scale = self.tikz_scale = options.get('scale') or 1.0
 
         # Visit the body
         if ctx.tikzbody():
@@ -441,11 +441,25 @@ class TikzVisitor(TikzParserVisitor):
 
     def visitPath_cmd(self, ctx: TikzParser.Path_cmdContext):
         """
-        Process a full path command.
+        Process a full path command, with its own [scale=…] in effect only inside it.
+        (On a \\node, scale enlarges the node and not its position.)
+        """
+        options = next((child for child in ctx.children or []
+                        if isinstance(child, TikzParser.Tikz_optionsContext)), None)
+        style = self._parse_options_ctx(options)
+        if not ctx.path_start().NODE_CMD():
+            self.tikz_scale = self.picture_scale * (style.get('scale') or 1.0)
+        try:
+            self._visit_path(ctx, style)
+        finally:
+            self.tikz_scale = self.picture_scale
+
+    def _visit_path(self, ctx: TikzParser.Path_cmdContext, style: dict):
+        """
+        Emit the shapes of a path command.
 
         Strategy:
-          1. Parse the inline options (line width, color, fill, arrow, …).
-          2. Walk path_elements, collecting:
+          1. Walk path_elements, collecting:
                - coordinates  → path points
                - shape_spec   → emit shape immediately
                - arc_spec     → emit arc
@@ -454,15 +468,7 @@ class TikzVisitor(TikzParserVisitor):
                - edge_op      → just a connector, no shape emitted
         """
         num_shapes_before = len(self.shapes)
-        # ---- 1. Style from the options block right after the path start ----
-        opt_ctx = None
-        for child in ctx.children or []:
-            if isinstance(child, TikzParser.Tikz_optionsContext):
-                opt_ctx = child
-                break
-        style = self._parse_options_ctx(opt_ctx)
-
-        # ---- 2. Walk path elements ----
+        # ---- 1. Walk path elements ----
         # We accumulate points for polylines; when we see a shape_spec we
         # emit the accumulated points (if any) plus the new shape.
         path_points: list[QPointF] = []
@@ -593,7 +599,7 @@ class TikzVisitor(TikzParserVisitor):
 
             i += 1
 
-        # ---- 3. If we accumulated 2+ points connected by --, emit a path ----
+        # ---- 2. If we accumulated 2+ points connected by --, emit a path ----
         if len(path_points) >= 2:
             self.shapes.append({
                 'type':      'path',
@@ -607,6 +613,7 @@ class TikzVisitor(TikzParserVisitor):
 
         for i in range(num_shapes_before, len(self.shapes)):
             self.shapes[i]['cmd_interval'] = self._interval(ctx)
+            self.shapes[i]['pixels_per_cm'] = self.tikz_scale * self.scaling
 
     # ------------------------------------------------------------------
     # Shape spec emission helpers

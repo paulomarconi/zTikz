@@ -89,6 +89,31 @@ class LayoutTests(RestartCase):
         self.open_window().show()
 
 
+class AutoCompileTests(RestartCase):
+    def test_button_and_menu_item_stay_in_step(self):
+        window = self.open_window()
+        for control in (window.auto_compile_button, window.auto_compile_action) * 2:
+            control.toggle()
+            self.assertEqual(window.auto_compile_button.isChecked(), window.auto_compile_enabled)
+            self.assertEqual(window.auto_compile_action.isChecked(), window.auto_compile_enabled)
+        self.assertTrue(window.auto_compile_enabled)
+
+    def test_the_choice_survives_a_rebuilt_menu_and_a_restart(self):
+        from zTikz.ui.menu import create_menu
+        window = self.open_window()
+        window.auto_compile_button.toggle()
+        window.setMenuBar(create_menu(window))          # what a change of language does
+        self.assertFalse(window.auto_compile_action.isChecked())
+        window.auto_compile_action.toggle()
+        self.assertTrue(window.auto_compile_button.isChecked())
+        window.auto_compile_action.toggle()
+
+        again = self.open_window()
+        self.assertFalse(again.auto_compile_enabled)
+        self.assertFalse(again.auto_compile_button.isChecked())
+        self.assertFalse(again.auto_compile_action.isChecked())
+
+
 class LanguageTests(RestartCase):
     def test_language_is_remembered(self):
         self.window.settings.setValue("language", "Español")

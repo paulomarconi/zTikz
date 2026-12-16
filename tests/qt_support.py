@@ -123,6 +123,8 @@ class WindowTestCase(unittest.TestCase):
     def setUpClass(cls):
         get_app()
         from zTikz.main import main_window
+        # Start as on a first run, not with the layout another test class left behind
+        _SandboxedQSettings("zTikz", "zTikz").clear()
         cls.window = main_window()
         cls.window.wait_for_compile()       # the startup compile runs in the background
 

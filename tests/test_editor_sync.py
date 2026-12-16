@@ -134,5 +134,51 @@ class CanvasDragTests(WindowTestCase):
         self.assertEqual(self.window.editor.toPlainText(), after)
 
 
+class ReplaceAllTests(WindowTestCase):
+    def replace_all(self, find, replace):
+        from zTikz.ui.menu import _replace_all, _show_find_dialog
+        _show_find_dialog(self.window)
+        self.addCleanup(self.window._find_dialog.hide)
+        self.window._find_input.setText(find)
+        self.window._replace_input.setText(replace)
+        _replace_all(self.window)
+
+    def test_it_is_one_undo_step_and_keeps_the_history(self):
+        editor = self.window.editor
+        editor.setPlainText("red red\nblue red\n")
+        editor.insertPlainText("% typed\n")
+        typed = editor.toPlainText()
+
+        self.replace_all("red", "green")
+        self.assertEqual(editor.toPlainText(), "% typed\ngreen green\nblue green\n")
+        editor.undo()
+        self.assertEqual(editor.toPlainText(), typed)
+        editor.undo()
+        self.assertEqual(editor.toPlainText(), "red red\nblue red\n")
+
+    def test_it_works_on_the_editor_the_cursor_is_in(self):
+        w = self.window
+        w.show()
+        w.editor.setPlainText("red")
+        w.preamble_editor.setPlainText("red preamble")
+        w.left_tabs.setCurrentIndex(2)
+        w.toggle_left_panel(2)
+        w.preamble_editor.setFocus()
+        self.replace_all("red", "green")
+        self.assertEqual((w.editor.toPlainText(), w.preamble_editor.toPlainText()), ("red", "green preamble"))
+
+        w.editor.setFocus()
+        self.replace_all("red", "blue")
+        self.assertEqual((w.editor.toPlainText(), w.preamble_editor.toPlainText()), ("blue", "green preamble"))
+
+    def test_no_match_changes_nothing(self):
+        editor = self.window.editor
+        editor.setPlainText("red")
+        editor.document().setModified(False)
+        self.replace_all("zz", "green")
+        self.assertEqual(editor.toPlainText(), "red")
+        self.assertFalse(editor.document().isModified())
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -551,10 +551,6 @@ def _prepare_compile_job(self, t_start):
     # Optimization #4: Use cached preamble content instead of reading from disk every time
     header_content = self._get_cached_preamble()
 
-    # Convert tight bounding box to TeX points for the preamble
-    # 1cm = 28.4527559 pt.
-    pts_per_cm = 28.4527559
-
     # Calculate tight bounding box directly from shapes (independent X and Y)
     max_extent_x = 50  # minimum extent padding
     max_extent_y = 50
@@ -570,11 +566,15 @@ def _prepare_compile_job(self, t_start):
     # Add padding to extents
     max_extent_x += 50
     max_extent_y += 50
-    computed_pdf_logical_width = max(200, max_extent_x * 2)
-    computed_pdf_logical_height = max(200, max_extent_y * 2)
+    # The page in canvas pixels, centered on the origin like the canvas itself
+    page_width = math.ceil(max(200, max_extent_x * 2))
+    page_height = math.ceil(max(200, max_extent_y * 2))
 
-    pixel_width_pt = (computed_pdf_logical_width / self.parser.scaling) * pts_per_cm
-    pixel_height_pt = (computed_pdf_logical_height / self.parser.scaling) * pts_per_cm
+    # The same in TeX points (1cm = 28.4527559pt). The preamble draws the page as a box inside
+    # the picture, where TikZ multiplies it by the picture's own [scale=...].
+    pt_per_pixel = 28.4527559 / (self.parser.scaling * abs(self.parser.tikz_scale))
+    pixel_width_pt = page_width * pt_per_pixel
+    pixel_height_pt = page_height * pt_per_pixel
 
     tex_content = header_content.replace("%%TIKZ_CODE%%", tikz_code_for_compile)
     tex_content = tex_content.replace("%%PIXEL_WIDTH%%", str(pixel_width_pt))
@@ -598,7 +598,7 @@ def _prepare_compile_job(self, t_start):
 
     return SimpleNamespace(
         t_start=t_start, tex_content=tex_content, content_hash=content_hash,
-        pixel_width_pt=pixel_width_pt, pixel_height_pt=pixel_height_pt,
+        page_width=page_width, page_height=page_height,
         pdflatex=pdflatex, static=static, static_hash=static_hash, fmt_tex_body=fmt_tex_body,
         stage="", process=None, cancel_reason=None, used_fmt=False,
         t_latex=None, t_latex_done=None,
@@ -854,23 +854,9 @@ def _finish_compile(self, job, returncode):
             self.preview.update()
             self.canvas.update()
 
-            # IMPORTANT: Synchronize the parser's scaling with the physical size of the PDF
-            # to keep the logical widget size reasonably small instead of matching high-DPI pixels.
-            pts_per_cm = 28.4527559
-            actual_pdf_width_pt = job.pixel_width_pt * getattr(self.parser, 'tikz_scale', 1.0)
-            actual_pdf_height_pt = job.pixel_height_pt * getattr(self.parser, 'tikz_scale', 1.0)
-
-            # Standard screen is ~96 DPI. Calculate physical widget size based on 96 DPI:
-            target_logical_width = max(200, int(actual_pdf_width_pt * (96.0 / 72.0)))
-            target_logical_height = max(200, int(actual_pdf_height_pt * (96.0 / 72.0)))
-
-            # New scaling maps logical screen pixels to cm
-            new_scaling = (target_logical_width / actual_pdf_width_pt) * pts_per_cm
-
-            self.parser.scaling = new_scaling
-            # Save the PDF logical size for the preview
-            self.pdf_logical_width = target_logical_width
-            self.pdf_logical_height = target_logical_height
+            # The page was laid out in canvas pixels, so the preview lines up with the canvas
+            self.pdf_logical_width = job.page_width
+            self.pdf_logical_height = job.page_height
 
             # --- Dynamic canvas sizing  ---
             # Update the logical canvas dimensions to match the content extent,
@@ -878,16 +864,11 @@ def _finish_compile(self, job, returncode):
             # grow/shrink with the drawn objects.
             MIN_CANVAS = 200
             MAX_CANVAS = 4000
-            self.logical_canvas_width = max(MIN_CANVAS, min(MAX_CANVAS, target_logical_width))
-            self.logical_canvas_height = max(MIN_CANVAS, min(MAX_CANVAS, target_logical_height))
+            self.logical_canvas_width = max(MIN_CANVAS, min(MAX_CANVAS, job.page_width))
+            self.logical_canvas_height = max(MIN_CANVAS, min(MAX_CANVAS, job.page_height))
 
             self.apply_zoom(self.preview_scale)
             self.refresh_overlay_layers()
-            # Optimization #5: Single parse pass after compilation instead of
-            # invalidate_cache() + parse (which forced two full ANTLR parses).
-            # The scaling just changed, so we invalidate and do one fresh parse.
-            self.parser.invalidate_cache()
-            self.parse_tikz_and_update_canvas()
         else:
             self.preview.setText(tr("Failed to load image."))
     except Exception as e:
